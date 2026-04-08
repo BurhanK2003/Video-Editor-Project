@@ -53,7 +53,7 @@ from .models import PlannedSegment, TimelineClip, WordToken
 from .overlays import create_motion_graphics_overlays
 
 TRANSITION_STYLES = ("none", "pro_weighted")
-SEGMENT_TRANSITIONS = ("jump_cut", "zoom_in", "whip", "smash_cut", "fade")
+SEGMENT_TRANSITIONS = ("jump_cut", "zoom_in", "zoom_blur", "whip", "smash_cut", "fade")
 PRO_TRANSITION_WEIGHTS = (
     # Reference-inspired shorts cadence: mostly hard cuts with sparse stylized accents.
     ("hard_cut", 0.68),
@@ -369,9 +369,6 @@ def _deterministic_unit_interval(seed_key: str) -> float:
 
 
 def _micro_zoom_params_for_shot(shot: TimelineClip) -> tuple[bool, float, float, float]:
-    # Pulse-style micro zooms are disabled by request to keep motion cleaner.
-    return False, MICRO_ZOOM_EVERY_SECONDS, MICRO_ZOOM_PULSE_SECONDS, MICRO_ZOOM_STRENGTH
-
     shot_duration = max(0.0, float(shot.timeline_end - shot.timeline_start))
     if shot_duration < 1.15:
         return False, MICRO_ZOOM_EVERY_SECONDS, MICRO_ZOOM_PULSE_SECONDS, MICRO_ZOOM_STRENGTH
@@ -1001,6 +998,24 @@ def _apply_zoom_punch_outgoing(clip: Any, fps: int, frame_count: int = 6) -> Any
     )
 
 
+def _apply_zoom_blur_outgoing(clip: Any, fps: int, frame_count: int = 5) -> Any:
+    def _zoom_blur(frame: np.ndarray, progress: float) -> np.ndarray:
+        base = frame.astype(np.float32)
+        layers = [base * 0.42]
+        for ratio, weight in ((0.25, 0.22), (0.50, 0.18), (0.75, 0.12), (1.0, 0.06)):
+            scaled = _center_crop_resize(frame, 1.0 + (0.20 * progress * ratio)).astype(np.float32)
+            layers.append(scaled * weight)
+        merged = np.sum(layers, axis=0)
+        return np.clip(merged, 0, 255).astype(np.uint8)
+
+    return _apply_tail_frames(
+        clip,
+        fps=fps,
+        frame_count=max(3, int(frame_count)),
+        transform=lambda frame, _idx, _total, progress: _zoom_blur(frame, progress),
+    )
+
+
 def _apply_whip_pan_outgoing(clip: Any, fps: int, direction: int, frame_count: int = 4) -> Any:
     return _apply_tail_frames(
         clip,
@@ -1077,6 +1092,7 @@ def _compose_with_adaptive_transitions(
     effect_from_segment = {
         "jump_cut": "hard_cut",
         "zoom_in": "zoom_punch",
+        "zoom_blur": "zoom_blur",
         "whip": "whip_pan",
         "smash_cut": "smash_cut",
         "fade": "fade_black",
@@ -1095,6 +1111,8 @@ def _compose_with_adaptive_transitions(
             continue
         elif effect == "zoom_punch":
             prepared[cut_idx] = _apply_zoom_punch_outgoing(prepared[cut_idx], fps=fps, frame_count=frame_count)
+        elif effect == "zoom_blur":
+            prepared[cut_idx] = _apply_zoom_blur_outgoing(prepared[cut_idx], fps=fps, frame_count=frame_count)
         elif effect == "whip_pan":
             prepared[cut_idx] = _apply_whip_pan_outgoing(
                 prepared[cut_idx],
@@ -1846,7 +1864,7 @@ def render_video(
     render_preset: str,
     music_folder: Path | None,
     log: callable,
-    transition_style: str = "crossfade",
+    transition_style: str = "pro_weighted",
     transition_duration: float = 0.4,
     caption_style: str = "beast",
     caption_position_ratio: float | None = None,

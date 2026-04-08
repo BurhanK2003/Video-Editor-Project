@@ -15,6 +15,8 @@ def map_transition_from_energy(energy: float) -> tuple[str, float]:
         return "jump_cut", 0.0
     if energy < 0.72:
         return "whip", 0.14
+    if energy < 0.82:
+        return "zoom_blur", 0.16
     if energy < 0.86:
         return "zoom_in", 0.20
     return "zoom_in", 0.18
@@ -22,7 +24,7 @@ def map_transition_from_energy(energy: float) -> tuple[str, float]:
 
 def _resolve_transition_type(existing: str, energy_based: str, energy: float) -> str:
     current = str(existing or "").strip().lower()
-    if current in {"jump_cut", "zoom_in", "whip", "smash_cut", "fade"}:
+    if current in {"jump_cut", "zoom_in", "zoom_blur", "whip", "smash_cut", "fade"}:
         # Keep low-energy intentional fades from planner/AI.
         if current == "fade" and energy <= 0.62:
             return "fade"
@@ -31,6 +33,14 @@ def _resolve_transition_type(existing: str, energy_based: str, energy: float) ->
             return energy_based
         return current
     return energy_based
+
+
+def _scene_emotion_shift(current_emotion: str, next_emotion: str) -> bool:
+    cur = str(current_emotion or "").strip().lower()
+    nxt = str(next_emotion or "").strip().lower()
+    if not cur or not nxt:
+        return False
+    return cur != nxt
 
 
 def _snap_time_to_beat(timestamp: float, beats: list[float], tolerance: float = 0.2) -> float:
@@ -89,6 +99,13 @@ def apply_energy_and_beat_mapping(
             energy_based=energy_transition,
             energy=cut_energy,
         )
+
+        if idx < len(timeline) - 1:
+            next_clip = timeline[idx + 1]
+            if _scene_emotion_shift(getattr(clip, "emotion", ""), getattr(next_clip, "emotion", "")):
+                if transition_type == "jump_cut" and cut_energy >= 0.58:
+                    transition_type = "zoom_blur"
+                    transition_seconds = max(0.14, transition_seconds)
 
         rebuilt.append(
             replace(

@@ -30,7 +30,7 @@ _OLLAMA_WORKING_TEXT_MODEL: str | None = None
 
 VALID_EMOTIONS = {"curiosity", "suspense", "excitement"}
 VALID_PACING = {"slow", "medium", "fast"}
-VALID_TRANSITIONS = {"jump_cut", "zoom_in", "whip", "fade"}
+VALID_TRANSITIONS = {"jump_cut", "zoom_in", "zoom_blur", "whip", "smash_cut", "fade"}
 VALID_SOURCE_PREFERENCES = {"local", "pexels", "pixabay", "openverse", "youtube-cc", "ai-qwen"}
 
 
@@ -590,7 +590,7 @@ def _ollama_structured_scene_plan(
         "Allowed values:\n"
         "- emotion: curiosity | suspense | excitement\n"
         "- pacing: slow | medium | fast\n"
-        "- transition_type: jump_cut | zoom_in | whip | fade\n"
+        "- transition_type: jump_cut | zoom_in | zoom_blur | whip | smash_cut | fade\n"
         "- clip_length_seconds: number between 1.0 and 3.5\n"
         "- preferred_sources: ordered list drawn from local, pexels, openverse, youtube-cc, ai-qwen\n"
         "JSON schema:\n"
@@ -657,7 +657,7 @@ def _ollama_critic_pass(plan_payload: list[dict]) -> dict[int, dict]:
         "Rules:\n"
         "- Keep the original meaning of narration.\n"
         "- Edit only scenes that need improvement.\n"
-        "- Use allowed values: emotion {curiosity,suspense,excitement}, transition_type {jump_cut,zoom_in,whip,fade}.\n"
+        "- Use allowed values: emotion {curiosity,suspense,excitement}, transition_type {jump_cut,zoom_in,zoom_blur,whip,smash_cut,fade}.\n"
         "- clip_length_seconds must be between 1.0 and 3.5.\n"
         "Output schema:\n"
         '{"edits":[{"index":3,"visual_query":"...","emotion":"curiosity",'
@@ -1121,6 +1121,8 @@ def _transition_for_segment(
     lower = text.lower()
     if any(k in lower for k in ("feel", "reflect", "remember", "calm", "breathe")):
         candidate = "fade"
+    elif any(k in lower for k in ("suddenly", "storm", "shift", "change", "through", "until")):
+        candidate = "zoom_blur"
     elif emotion == "excitement" or words_per_second >= 2.9:
         candidate = "whip"
     elif "!" in text or any(k in lower for k in ("one", "secret", "must", "never")):
