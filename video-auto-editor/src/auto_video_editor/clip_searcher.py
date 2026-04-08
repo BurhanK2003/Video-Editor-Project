@@ -17,6 +17,28 @@ FAISS_MIN_SCENES = 400
 FAISS_TOP_K = 80
 FAST_CPU_MAX_LOCAL_CLIPS = 140
 
+_QUERY_NOISE = {
+    "cinematic",
+    "4k",
+    "broll",
+    "b-roll",
+    "documentary",
+    "this",
+    "thi",
+    "thats",
+    "heres",
+    "doesnt",
+    "dont",
+    "video",
+    "footage",
+    "stock",
+}
+
+_QUERY_STOP = {
+    "the", "and", "that", "with", "from", "this", "have", "into", "your", "they",
+    "are", "was", "were", "for", "you", "our", "their", "there", "just", "very", "then", "than",
+}
+
 
 @dataclass
 class SelectedClip:
@@ -105,22 +127,36 @@ class _LocalSceneRetriever:
 def build_semantic_queries(text: str, global_keywords: list[str], max_queries: int = 3) -> list[str]:
     cleaned = " ".join((text or "").split()).strip()
     base_tokens = re.findall(r"[a-zA-Z']+", cleaned.lower())
-    base_tokens = [t for t in base_tokens if len(t) > 2]
-
-    local_keywords = [
+    base_tokens = [
         t for t in base_tokens
-        if t not in {"the", "and", "that", "with", "from", "this", "have", "into", "your", "they"}
+        if len(t) > 2
+        and t not in _QUERY_NOISE
+        and t not in _QUERY_STOP
+        and not t.endswith("'s")
     ]
-    head = " ".join(local_keywords[:6]).strip() or "nature wildlife"
 
-    globals_hint = " ".join(global_keywords[:4]).strip()
+    # Keep order but dedupe to preserve strongest semantic terms.
+    filtered: list[str] = []
+    seen_tok: set[str] = set()
+    for tok in base_tokens:
+        if tok in seen_tok:
+            continue
+        seen_tok.add(tok)
+        filtered.append(tok)
+
+    head = " ".join(filtered[:6]).strip() or "nature wildlife forest"
+
+    globals_hint = " ".join([g for g in global_keywords[:4] if g not in _QUERY_NOISE]).strip()
+    subject = " ".join(head.split()[:4]).strip() or "nature wildlife"
     queries = [
-        f"{head} documentary nature",
-        f"calm meditative {head}",
-        f"wildlife {head} cinematic",
+        subject,
+        f"{head} close up",
+        f"{subject} slow motion",
+        f"{subject} macro detail",
+        f"{subject} natural movement",
     ]
     if globals_hint:
-        queries.append(f"{head} {globals_hint}")
+        queries.append(f"{subject} {globals_hint}")
 
     deduped: list[str] = []
     seen: set[str] = set()
@@ -200,7 +236,7 @@ async def _search_pexels(session, queries: list[str], api_key: str) -> list[_Onl
     for query in queries:
         url = (
             "https://api.pexels.com/videos/search"
-            f"?query={quote_plus(query)}&per_page=6&orientation=landscape"
+            f"?query={quote_plus(query)}&per_page=15&orientation=portrait"
         )
         payload = await _fetch_json(session, url, headers=headers)
         for item in payload.get("videos", [])[:6]:
@@ -235,7 +271,7 @@ async def _search_pixabay(session, queries: list[str], api_key: str) -> list[_On
     for query in queries:
         url = (
             "https://pixabay.com/api/videos/"
-            f"?key={quote_plus(api_key)}&q={quote_plus(query)}&per_page=6"
+            f"?key={quote_plus(api_key)}&q={quote_plus(query)}&per_page=15&orientation=vertical"
         )
         payload = await _fetch_json(session, url)
         for item in payload.get("hits", [])[:6]:
@@ -430,6 +466,47 @@ async def _search_segment_parallel(
             log(f"Scene search: local picked score={local_selected.score:.3f}")
         return local_selected
 
+    preferred_order = [str(item).strip().lower() for item in (segment.preferred_sources or []) if str(item).strip()]
+    online_tokens = {"pexels", "pixabay", "openverse", "youtube-cc", "ai-qwen"}
+    prefers_stock = bool(set(preferred_order).intersection(online_tokens))
+
+    local_rank = preferred_order.index("local") if "local" in preferred_order else 999
+    stock_rank = min((preferred_order.index(src) for src in preferred_order if src in online_tokens), default=999)
+    local_first = local_rank <= stock_rank
+
+    # God-mode fallback policy:
+    # 1) Keep local when it is reasonably relevant.
+    # 2) Fall back to online stock when local is weak or clearly worse.
+    if local_first:
+        if local_selected.score >= 0.24 and online_selected.score <= local_selected.score + 0.12:
+            if log:
+                log(
+                    "Scene search: local-first policy kept local "
+                    f"(local={local_selected.score:.3f}, online={online_selected.score:.3f})"
+                )
+            return local_selected
+        if online_selected.score > local_selected.score + 0.10:
+            if log:
+                log(
+                    "Scene search: local weak, falling back to online "
+                    f"(online={online_selected.score:.3f}, local={local_selected.score:.3f})"
+                )
+            return online_selected
+        if log:
+            log(
+                "Scene search: local kept after fallback check "
+                f"(local={local_selected.score:.3f}, online={online_selected.score:.3f})"
+            )
+        return local_selected
+
+    if prefers_stock and online_selected.score >= local_selected.score - 0.03:
+        if log:
+            log(
+                "Scene search: online preferred by source plan "
+                f"(online={online_selected.score:.3f}, local={local_selected.score:.3f})"
+            )
+        return online_selected
+
     if online_selected.score > local_selected.score + 0.05:
         if log:
             log(
@@ -454,6 +531,8 @@ async def select_best_clips_async(
     pexels_key: str,
     pixabay_key: str,
     clip_model_name: str,
+    clip_repeat_cooldown: int = 15,
+    strict_no_repeat_within_scenes: int = 15,
     log: callable | None = None,
 ) -> list[SelectedClip]:
     cpu_count = max(1, int(os.cpu_count() or 4))
@@ -462,6 +541,12 @@ async def select_best_clips_async(
     else:
         indexer_probe = ClipIndexer(clips_folder=clips_folder, model_name=clip_model_name, log=log)
         local_clips = indexer_probe.list_local_clips()
+        local_clips = [
+            p
+            for p in local_clips
+            if not p.stem.lower().startswith("edited_video")
+            and ".temp" not in p.name.lower()
+        ]
 
     if cpu_count <= 8 and len(local_clips) > FAST_CPU_MAX_LOCAL_CLIPS:
         local_clips = sorted(
@@ -482,19 +567,46 @@ async def select_best_clips_async(
     working_folder.mkdir(parents=True, exist_ok=True)
     indexer = ClipIndexer(clips_folder=working_folder, model_name=clip_model_name, log=log)
 
+    # Guard advanced CLIP indexing so startup/network/model stalls do not freeze the full pipeline.
+    index_timeout_sec = max(30, int(os.getenv("CLIP_INDEX_TIMEOUT_SEC", "120") or "120"))
+    if log and local_clips:
+        log(
+            "Advanced CLIP indexing started: "
+            f"clips={len(local_clips)}, timeout={index_timeout_sec}s"
+        )
+
     # If local clips exist but indexer root differs, explicitly pass paths.
-    local_scenes = await asyncio.to_thread(indexer.build_local_scene_index, local_clips if local_clips else None)
+    local_scenes: list[SceneEmbedding] = []
+    try:
+        local_scenes = await asyncio.wait_for(
+            asyncio.to_thread(indexer.build_local_scene_index, local_clips if local_clips else None),
+            timeout=float(index_timeout_sec),
+        )
+    except asyncio.TimeoutError:
+        if log:
+            log(
+                "Advanced CLIP indexing timed out; continuing without local scene index "
+                f"(timeout={index_timeout_sec}s)."
+            )
+    except Exception as exc:
+        if log:
+            log(f"Advanced CLIP indexing failed; continuing without local scene index ({exc}).")
+
     local_retriever = _LocalSceneRetriever(local_scenes, log=log)
 
     # Phase 2 speedup: encode all unique segment queries in one batch.
     global_keywords = _global_keywords_from_plan(plan)
-    max_queries_per_segment = 2 if cpu_count <= 8 else 3
+    max_queries_per_segment = 3 if cpu_count <= 8 else 4
     segment_queries: list[list[str]] = []
     query_bank: list[str] = []
     seen_queries: set[str] = set()
     for segment in plan:
+        # Prioritize planner visual intent while still anchoring to spoken context.
+        query_seed = " ".join(
+            part for part in [segment.visual_query or "", segment.text or ""] if str(part).strip()
+        )
         queries = build_semantic_queries(
-            segment.text or segment.visual_query,
+            query_seed,
             global_keywords,
             max_queries=max_queries_per_segment,
         )
@@ -521,9 +633,15 @@ async def select_best_clips_async(
         )
 
     selected: list[SelectedClip] = []
+    source_usage: dict[str, int] = {}
+    recent_sources: list[str] = []
+    strict_window = max(0, int(strict_no_repeat_within_scenes))
+    cooldown = max(2, int(clip_repeat_cooldown))
     online_cache = output_path.parent / "_stock_cache" / "async_online"
     allow_online_runtime = bool(allow_online)
-    if allow_online and cpu_count <= 8 and len(plan) >= 12:
+    # Keep online scene search available unless workload is truly heavy.
+    # Previous gating disabled online too often and biased selection toward local-only clips.
+    if allow_online and cpu_count <= 8 and len(plan) >= 16 and len(local_clips) >= 220:
         allow_online_runtime = False
         if log:
             log("Runtime optimization: skipping advanced per-scene online search on slower CPU.")
@@ -545,6 +663,44 @@ async def select_best_clips_async(
         )
         if pick is None:
             continue
+
+        if float(pick.score) < 0.20:
+            if log:
+                log(
+                    "Scene search: weak semantic hit dropped "
+                    f"(score={pick.score:.3f}, query='{pick.query}')"
+                )
+            continue
+
+        source_key = str(pick.source_path.resolve()) if pick.source_path.exists() else str(pick.source_path)
+        prev_uses = source_usage.get(source_key, 0)
+        if prev_uses >= 2:
+            if log:
+                log(f"Scene search: skipping overused source ({pick.source_path.name})")
+            continue
+        if recent_sources and source_key == recent_sources[-1]:
+            if log:
+                log(f"Scene search: skipping immediate repeat source ({pick.source_path.name})")
+            continue
+        if strict_window > 0 and source_key in set(recent_sources[-strict_window:]):
+            if log:
+                log(
+                    "Scene search: strict no-repeat blocked source "
+                    f"({pick.source_path.name}, window={strict_window})"
+                )
+            continue
+        if source_key in set(recent_sources[-cooldown:]):
+            if log:
+                log(
+                    "Scene search: cooldown blocked source "
+                    f"({pick.source_path.name}, cooldown={cooldown})"
+                )
+            continue
+
+        source_usage[source_key] = prev_uses + 1
+        recent_sources.append(source_key)
+        if len(recent_sources) > 6:
+            recent_sources = recent_sources[-6:]
         selected.append(pick)
 
     return selected
@@ -558,6 +714,8 @@ def select_best_clips(
     pexels_key: str,
     pixabay_key: str,
     clip_model_name: str,
+    clip_repeat_cooldown: int = 15,
+    strict_no_repeat_within_scenes: int = 15,
     log: callable | None = None,
 ) -> list[SelectedClip]:
     return asyncio.run(
@@ -569,6 +727,8 @@ def select_best_clips(
             pexels_key=pexels_key,
             pixabay_key=pixabay_key,
             clip_model_name=clip_model_name,
+            clip_repeat_cooldown=clip_repeat_cooldown,
+            strict_no_repeat_within_scenes=strict_no_repeat_within_scenes,
             log=log,
         )
     )

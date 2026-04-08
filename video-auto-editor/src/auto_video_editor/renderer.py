@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from typing import Any
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFile, ImageFont
 
 from moviepy.audio.AudioClip import AudioClip
 from moviepy.audio.AudioClip import CompositeAudioClip
@@ -53,12 +53,14 @@ from .models import PlannedSegment, TimelineClip, WordToken
 from .overlays import create_motion_graphics_overlays
 
 TRANSITION_STYLES = ("none", "pro_weighted")
-SEGMENT_TRANSITIONS = ("jump_cut", "zoom_in", "whip", "fade")
+SEGMENT_TRANSITIONS = ("jump_cut", "zoom_in", "whip", "smash_cut", "fade")
 PRO_TRANSITION_WEIGHTS = (
-    ("zoom_punch", 0.40),
-    ("smash_cut", 0.30),
-    ("whip_pan", 0.20),
-    ("fade_black", 0.10),
+    # Reference-inspired shorts cadence: mostly hard cuts with sparse stylized accents.
+    ("hard_cut", 0.68),
+    ("whip_pan", 0.14),
+    ("zoom_punch", 0.10),
+    ("smash_cut", 0.05),
+    ("fade_black", 0.03),
 )
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
@@ -66,14 +68,120 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 MICRO_ZOOM_EVERY_SECONDS = 2.35
 MICRO_ZOOM_PULSE_SECONDS = 0.46
 MICRO_ZOOM_STRENGTH = 0.055
-MUSIC_BASE_GAIN = 0.12
-MUSIC_DUCKED_GAIN = 0.045
-MUSIC_MAX_VOICE_RATIO = 0.28
+MUSIC_BASE_GAIN = 0.09
+MUSIC_DUCKED_GAIN = 0.022
+MUSIC_MAX_VOICE_RATIO = 0.16
 MUSIC_ENVELOPE_STEP_SECONDS = 0.08
 MUSIC_FADE_IN_SECONDS = 0.85
 MUSIC_FADE_OUT_SECONDS = 1.10
 CAPTION_IN_POP_SECONDS = 0.08
 CAPTION_OUT_FADE_SECONDS = 0.10
+
+# Some stock sources contain truncated image streams; load what is available
+# instead of failing the entire render.
+ImageFile.LOAD_TRUNCATED_IMAGES = True
+
+
+def _placeholder_clip(duration: float, width: int, height: int):
+    return ImageClip(np.zeros((max(1, int(height)), max(1, int(width)), 3), dtype=np.uint8)).set_duration(max(0.2, float(duration)))
+
+
+def _safe_image_source_clip(path: Path, needed: float, width: int, height: int, log: callable):
+    try:
+        return ImageClip(str(path)).set_duration(needed)
+    except Exception as exc:
+        log(f"Source image skipped: failed to open {path} ({exc}); using black placeholder instead.")
+        return _placeholder_clip(needed, width, height)
+
+
+def _decode_max_height() -> int:
+    raw = str(os.getenv("VIDEO_DECODE_MAX_HEIGHT", "1080")).strip()
+    try:
+        parsed = int(raw)
+    except Exception:
+        parsed = 1080
+    return max(360, min(2160, parsed))
+
+
+def _decode_ffmpeg_params() -> list[str]:
+    # Keep decoder resilient to mildly corrupted H.264 streams and reduce noisy stderr spam.
+    return [
+        "-loglevel",
+        "error",
+        "-fflags",
+        "+discardcorrupt",
+        "-err_detect",
+        "ignore_err",
+    ]
+
+
+def _probe_clip_readable(clip: Any) -> bool:
+    try:
+        dur = float(clip.duration or 0.0)
+    except Exception:
+        dur = 0.0
+    probe_times = [0.0]
+    if dur > 0.35:
+        probe_times.append(min(dur - 0.05, max(0.10, dur * 0.35)))
+    if dur > 1.20:
+        probe_times.append(min(dur - 0.05, dur * 0.70))
+
+    for t in probe_times:
+        try:
+            _ = clip.get_frame(max(0.0, float(t)))
+        except Exception:
+            return False
+    return True
+
+
+def _safe_video_source_clip(path: Path, log: callable):
+    try:
+        # B-roll source audio is unused in final mix; skip audio decode to reduce RAM use.
+        # Downscale decode resolution to avoid 4K frame allocation spikes on low-pagefile systems.
+        max_h = _decode_max_height()
+        ffmpeg_params = _decode_ffmpeg_params()
+        try:
+            clip = VideoFileClip(
+                str(path),
+                audio=False,
+                target_resolution=(max_h, None),
+                ffmpeg_params=ffmpeg_params,
+            )
+        except TypeError:
+            # Older MoviePy builds may not expose target_resolution.
+            try:
+                clip = VideoFileClip(str(path), audio=False, ffmpeg_params=ffmpeg_params)
+            except TypeError:
+                clip = VideoFileClip(str(path), audio=False)
+
+        if not _probe_clip_readable(clip):
+            try:
+                clip.close()
+            except Exception:
+                pass
+            log(f"Source clip skipped: unstable/degraded decode for {path.name}; using placeholder.")
+            return None
+        return clip
+    except Exception as exc:
+        # Low-pagefile systems can fail video decode setup. Retry with lighter decode first.
+        msg = str(exc).lower()
+        if "winerror 1455" in msg or "paging file" in msg:
+            try:
+                clip = VideoFileClip(str(path), audio=False)
+                if not _probe_clip_readable(clip):
+                    try:
+                        clip.close()
+                    except Exception:
+                        pass
+                    log(f"Source clip skipped: unstable/degraded decode for {path.name}; using placeholder.")
+                    return None
+                return clip
+            except Exception as retry_exc:
+                log(f"Source clip skipped: failed to open video file {path} ({retry_exc}).")
+                return None
+
+        log(f"Source clip skipped: failed to open video file {path} ({exc}).")
+        return None
 
 
 def _subclip(clip, start_time: float = 0.0, end_time: float | None = None):
@@ -144,7 +252,7 @@ CAPTION_STYLE_PRESETS = {
         "shadow": (0, 0, 0, 90),
         "position_ratio": 0.54,
         "pop_strength": 0.0,
-        "max_lines": 6,
+        "max_lines": 2,
         "gradient_text": False,
     },
     "yellow_active": {
@@ -158,7 +266,7 @@ CAPTION_STYLE_PRESETS = {
         "shadow": (0, 0, 0, 70),
         "position_ratio": 0.58,
         "pop_strength": 0.0,
-        "max_lines": 5,
+        "max_lines": 2,
         "gradient_text": False,
     },
     "gradient_fill": {
@@ -172,7 +280,7 @@ CAPTION_STYLE_PRESETS = {
         "shadow": (0, 0, 0, 100),
         "position_ratio": 0.52,
         "pop_strength": 0.0,
-        "max_lines": 5,
+        "max_lines": 2,
         "gradient_text": True,
         "gradient_top": (255, 116, 255, 255),
         "gradient_bottom": (102, 225, 255, 255),
@@ -393,7 +501,7 @@ def _adaptive_music_mix(
         safe_gain = MUSIC_MAX_VOICE_RATIO * (voice_median / music_median)
         base_gain = max(0.04, min(base_gain, safe_gain))
 
-    duck_gain = max(0.022, min(base_gain * 0.52, MUSIC_DUCKED_GAIN))
+    duck_gain = max(0.015, min(base_gain * 0.46, MUSIC_DUCKED_GAIN))
     spread = max(1e-6, voice_p90 - voice_median)
 
     def gain_at(t: float) -> float:
@@ -442,6 +550,109 @@ def _adaptive_music_mix(
         "voice_median": float(voice_median),
         "music_median": float(music_median),
     }
+
+
+def _pick_music_start_offset(
+    music_clip: AudioClip,
+    voiceover_clip: AudioClip,
+    final_duration: float,
+    subtitle_plan: list[PlannedSegment] | None = None,
+) -> float:
+    """Pick a music section offset that best matches voice pacing and hook energy.
+
+    This avoids always starting from the beginning of a track.
+    """
+    try:
+        music_duration = float(music_clip.duration or 0.0)
+        target = max(1.0, float(final_duration))
+        if music_duration <= (target + 0.5):
+            return 0.0
+
+        step = 0.16
+        # Voice profile over final timeline length.
+        voice_env = _clip_rms_profile(voiceover_clip, target, step)
+        if len(voice_env) < 8:
+            return 0.0
+
+        voice_arr = np.asarray(voice_env, dtype=np.float32)
+        v_min, v_max = float(voice_arr.min()), float(voice_arr.max())
+        v_spread = max(1e-6, v_max - v_min)
+        voice_norm = (voice_arr - v_min) / v_spread
+        voice_med = float(np.median(voice_norm))
+        voice_std = float(np.std(voice_norm)) + 1e-6
+        speech_presence = (voice_norm > (voice_med + 0.20 * voice_std)).astype(np.float32)
+
+        # Optional subtitle accent points (word-level timing) for stronger phrase alignment.
+        accent_times: list[float] = []
+        if subtitle_plan:
+            for seg in subtitle_plan:
+                for token in (seg.word_tokens or []):
+                    tok = str(token.text or "").strip()
+                    if not tok:
+                        continue
+                    norm = re.sub(r"[^A-Za-z0-9']+", "", tok).lower()
+                    if not norm:
+                        continue
+                    if norm in EMPHASIS_HINT_WORDS or any(ch.isdigit() for ch in tok) or tok.endswith(("!", "?", ":")):
+                        accent_times.append(float(token.start))
+        accent_times = sorted(t for t in accent_times if 0.0 <= t <= target)
+
+        # Full music profile so we can score candidate windows quickly.
+        music_env = _clip_rms_profile(music_clip, music_duration, step)
+        if len(music_env) < len(voice_env) + 4:
+            return 0.0
+
+        music_arr = np.asarray(music_env, dtype=np.float32)
+        m_min, m_max = float(music_arr.min()), float(music_arr.max())
+        m_spread = max(1e-6, m_max - m_min)
+        music_norm = (music_arr - m_min) / m_spread
+
+        need = len(voice_env)
+        hook = max(4, min(need, int(round(3.0 / step))))
+        stride = max(1, int(round(0.40 / step)))
+        max_start = max(0, len(music_norm) - need)
+
+        best_idx = 0
+        best_score = float("-inf")
+        for start_idx in range(0, max_start + 1, stride):
+            window = music_norm[start_idx : start_idx + need]
+            if len(window) < need:
+                continue
+
+            hook_energy = float(np.mean(window[:hook]))
+            dynamics = float(np.std(window))
+            # Penalize overly loud music under speech-heavy moments.
+            speech_overlap = float(np.mean(window * speech_presence))
+            # Avoid near-silent windows that feel dead.
+            silence_penalty = float(np.mean(window < 0.08))
+
+            accent_alignment = 0.0
+            if accent_times:
+                peak_positions = np.argpartition(window, -max(1, min(10, len(window) // 4)))[-max(1, min(10, len(window) // 4)):]
+                peak_positions = sorted(int(p) for p in peak_positions)
+                if peak_positions:
+                    hits = 0
+                    for t in accent_times[:20]:
+                        rel_idx = int(round(max(0.0, min(target, t)) / step))
+                        nearest = min(abs(rel_idx - p) for p in peak_positions)
+                        if nearest <= 3:
+                            hits += 1
+                    accent_alignment = hits / max(1, min(20, len(accent_times)))
+
+            score = (
+                hook_energy * 1.35
+                + dynamics * 0.85
+                - speech_overlap * 0.45
+                - silence_penalty * 0.70
+                + accent_alignment * 0.55
+            )
+            if score > best_score:
+                best_score = score
+                best_idx = start_idx
+
+        return float(best_idx * step)
+    except Exception:
+        return 0.0
 
 
 def _wrap_text(
@@ -571,7 +782,9 @@ def _build_trimmed_voiceover(
     audio_parts: list[AudioClip] = []
     remapped: list[PlannedSegment] = []
 
-    max_gap_keep = 0.22
+    # Aggressive pause trimming for snappy narration.
+    # Reduces natural breathing space to tighten pacing without sounding unnatural.
+    max_gap_keep = 0.13
     cursor = 0.0
     prev_end = 0.0
     trimmed_gap_total = 0.0
@@ -619,6 +832,8 @@ def _build_trimmed_voiceover(
                 pacing=seg.pacing,
                 transition_type=seg.transition_type,
                 clip_length_seconds=seg.clip_length_seconds,
+                preferred_sources=seg.preferred_sources,
+                anchor_terms=seg.anchor_terms,
             )
         )
         cursor = new_end
@@ -665,6 +880,20 @@ def _build_weighted_transition_sequence(cut_count: int, rng: random.Random) -> l
     remainders.sort(key=lambda item: (item[0], item[1]), reverse=True)
     for idx in range(remaining):
         counts[remainders[idx % len(remainders)][2]] += 1
+
+    # Keep stylized transitions intentionally sparse to avoid visual noise/glitches.
+    stylized_names = ("whip_pan", "zoom_punch", "smash_cut", "fade_black")
+    stylized_total = sum(counts.get(name, 0) for name in stylized_names)
+    max_stylized = max(2, min(4, int(round(cut_count * 0.16))))
+    if stylized_total > max_stylized:
+        overflow = stylized_total - max_stylized
+        for name in sorted(stylized_names, key=lambda n: counts.get(n, 0), reverse=True):
+            if overflow <= 0:
+                break
+            take = min(overflow, max(0, counts.get(name, 0)))
+            counts[name] = counts.get(name, 0) - take
+            overflow -= take
+        counts["hard_cut"] = counts.get("hard_cut", 0) + (stylized_total - max_stylized)
 
     sequence: list[str] = []
     for name, _weight in PRO_TRANSITION_WEIGHTS:
@@ -763,20 +992,20 @@ def _apply_head_frames(
     return clip.fl(_frame, keep_duration=True)
 
 
-def _apply_zoom_punch_outgoing(clip: Any, fps: int) -> Any:
+def _apply_zoom_punch_outgoing(clip: Any, fps: int, frame_count: int = 6) -> Any:
     return _apply_tail_frames(
         clip,
         fps=fps,
-        frame_count=6,
+        frame_count=max(2, int(frame_count)),
         transform=lambda frame, _idx, _total, progress: _center_crop_resize(frame, 1.0 + 0.20 * progress),
     )
 
 
-def _apply_whip_pan_outgoing(clip: Any, fps: int, direction: int) -> Any:
+def _apply_whip_pan_outgoing(clip: Any, fps: int, direction: int, frame_count: int = 4) -> Any:
     return _apply_tail_frames(
         clip,
         fps=fps,
-        frame_count=4,
+        frame_count=max(2, int(frame_count)),
         transform=lambda frame, _idx, _total, progress: _apply_horizontal_motion_blur(
             frame,
             max(8, int(round(frame.shape[1] * (0.015 + 0.03 * progress)))) * (1 if direction >= 0 else -1),
@@ -784,12 +1013,17 @@ def _apply_whip_pan_outgoing(clip: Any, fps: int, direction: int) -> Any:
     )
 
 
-def _apply_smash_cut_incoming(clip: Any, fps: int) -> Any:
+def _apply_smash_cut_incoming(clip: Any, fps: int, frame_count: int = 1) -> Any:
+    # Soft punch-in avoids the white-frame flash that reads as flicker.
     return _apply_head_frames(
         clip,
         fps=fps,
-        frame_count=1,
-        transform=lambda frame, _idx, _total, _progress: np.full_like(frame, 255, dtype=np.uint8),
+        frame_count=max(1, int(frame_count)),
+        transform=lambda frame, _idx, total, progress: _blend_with_color(
+            _center_crop_resize(frame, 1.02 + 0.02 * (1.0 - progress)),
+            (0, 0, 0),
+            max(0.05, 0.16 * (1.0 - (progress / max(1.0, float(total))))),
+        ),
     )
 
 
@@ -799,18 +1033,14 @@ def _apply_fade_black_pair(
     fps: int,
     frame_count: int,
 ) -> tuple[Any, Any]:
+    # Single-sided fade avoids compounded black frames and handoff spikes.
     outgoing_fx = _apply_tail_frames(
         outgoing,
         fps=fps,
         frame_count=frame_count,
         transform=lambda frame, _idx, _total, progress: _blend_with_color(frame, (0, 0, 0), progress),
     )
-    incoming_fx = _apply_head_frames(
-        incoming,
-        fps=fps,
-        frame_count=frame_count,
-        transform=lambda frame, _idx, _total, progress: _blend_with_color(frame, (0, 0, 0), 1.0 - progress),
-    )
+    incoming_fx = incoming
     return outgoing_fx, incoming_fx
 
 
@@ -844,26 +1074,49 @@ def _compose_with_adaptive_transitions(
     sequence = _build_weighted_transition_sequence(len(active_cut_indices), rng)
     counts: dict[str, int] = {name: 0 for name, _weight in PRO_TRANSITION_WEIGHTS}
 
+    effect_from_segment = {
+        "jump_cut": "hard_cut",
+        "zoom_in": "zoom_punch",
+        "whip": "whip_pan",
+        "smash_cut": "smash_cut",
+        "fade": "fade_black",
+    }
+
     for cut_order, cut_idx in enumerate(active_cut_indices):
-        effect = sequence[cut_order]
+        seg = transition_plan[cut_idx]
+        hinted = effect_from_segment.get(str(seg.transition_type or "").strip().lower())
+        effect = hinted if hinted in counts else sequence[cut_order]
         counts[effect] = counts.get(effect, 0) + 1
         direction = -1 if (cut_idx % 2) else 1
+        transition_seconds = max(0.08, min(float(seg.transition_seconds or 0.18), 0.45))
+        frame_count = max(2, min(8, int(round(transition_seconds * max(1, int(fps))))))
 
-        if effect == "zoom_punch":
-            prepared[cut_idx] = _apply_zoom_punch_outgoing(prepared[cut_idx], fps=fps)
+        if effect == "hard_cut":
+            continue
+        elif effect == "zoom_punch":
+            prepared[cut_idx] = _apply_zoom_punch_outgoing(prepared[cut_idx], fps=fps, frame_count=frame_count)
         elif effect == "whip_pan":
-            prepared[cut_idx] = _apply_whip_pan_outgoing(prepared[cut_idx], fps=fps, direction=direction)
-        elif effect == "smash_cut":
-            prepared[cut_idx + 1] = _apply_smash_cut_incoming(prepared[cut_idx + 1], fps=fps)
-        elif effect == "fade_black":
-            fade_frames = rng.choice((2, 3, 4))
-            prepared[cut_idx], prepared[cut_idx + 1] = _apply_fade_black_pair(
+            prepared[cut_idx] = _apply_whip_pan_outgoing(
                 prepared[cut_idx],
+                fps=fps,
+                direction=direction,
+                frame_count=max(3, frame_count),
+            )
+        elif effect == "smash_cut":
+            prepared[cut_idx + 1] = _apply_smash_cut_incoming(
                 prepared[cut_idx + 1],
                 fps=fps,
-                frame_count=fade_frames,
+                frame_count=1 if transition_seconds <= 0.14 else 2,
             )
-
+        elif effect == "fade_black":
+            out_fx, in_fx = _apply_fade_black_pair(
+                outgoing=prepared[cut_idx],
+                incoming=prepared[cut_idx + 1],
+                fps=fps,
+                frame_count=max(2, frame_count),
+            )
+            prepared[cut_idx] = out_fx
+            prepared[cut_idx + 1] = in_fx
     final_clip = concatenate_videoclips(prepared, method="compose")
     return final_clip, len(active_cut_indices), {k: v for k, v in counts.items() if v > 0}
 
@@ -918,7 +1171,7 @@ def _sync_plan_to_voice_energy(
 
     updated: list[PlannedSegment] = []
     forced_emphasis = 0
-    transitions_disabled = 0
+    transitions_softened = 0
 
     for idx, seg in enumerate(subtitle_plan):
         local_energy = seg_energy[idx] if idx < len(seg_energy) else baseline
@@ -933,8 +1186,9 @@ def _sync_plan_to_voice_energy(
         if idx < len(boundary_energy):
             b_ratio = boundary_energy[idx] / baseline
             if b_ratio < 0.70:
-                transition_after = False
-                transitions_disabled += 1
+                transition_after = True
+                transition_seconds = max(0.10, transition_seconds * 0.90)
+                transitions_softened += 1
             elif b_ratio >= 1.35:
                 transition_after = True
                 transition_seconds = max(0.10, transition_seconds * 0.72)
@@ -958,13 +1212,15 @@ def _sync_plan_to_voice_energy(
                 pacing=seg.pacing,
                 transition_type=seg.transition_type,
                 clip_length_seconds=seg.clip_length_seconds,
+                preferred_sources=seg.preferred_sources,
+                anchor_terms=seg.anchor_terms,
             )
         )
 
     log(
         "Beat sync: "
         f"{forced_emphasis} extra emphasis points, "
-        f"{transitions_disabled} low-energy cuts switched to hard cuts"
+        f"{transitions_softened} low-energy cuts softened"
     )
     return updated
 
@@ -1130,23 +1386,67 @@ def _word_windows_for_segment(segment: PlannedSegment) -> list[tuple[str, float,
 
     seg_start = float(segment.start)
     seg_dur = max(0.2, float(segment.end) - seg_start)
-    windows = []
+
+    # Build stable, continuous windows from token centers to prevent highlight drift.
+    raw: list[tuple[str, float, float]] = []
     for token in tokens:
-        ws = max(0.0, float(token.start) - seg_start)
-        we = max(ws + 0.04, float(token.end) - seg_start)
-        windows.append((token.text, min(ws, seg_dur), min(we, seg_dur)))
-    return windows
+        ws = max(0.0, min(seg_dur, float(token.start) - seg_start))
+        we = max(ws + 0.03, min(seg_dur, float(token.end) - seg_start))
+        raw.append((token.text, ws, we))
+
+    if not raw:
+        return []
+
+    raw.sort(key=lambda item: (item[1], item[2]))
+    if len(raw) == 1:
+        return [(raw[0][0], 0.0, seg_dur)]
+
+    centers = [max(0.0, min(seg_dur, (ws + we) * 0.5)) for _text, ws, we in raw]
+    windows: list[tuple[str, float, float]] = []
+    for idx, (text, _ws, _we) in enumerate(raw):
+        if idx == 0:
+            start = 0.0
+        else:
+            start = (centers[idx - 1] + centers[idx]) * 0.5
+
+        if idx == len(raw) - 1:
+            end = seg_dur
+        else:
+            end = (centers[idx] + centers[idx + 1]) * 0.5
+
+        start = max(0.0, min(seg_dur, start))
+        end = max(start + 0.04, min(seg_dur, end))
+        windows.append((text, start, end))
+
+    # Ensure strict monotonic ordering with tiny guard for floating-point ties.
+    repaired: list[tuple[str, float, float]] = []
+    prev_end = 0.0
+    for idx, (text, start, end) in enumerate(windows):
+        s = max(prev_end, start)
+        e = max(s + 0.04, end)
+        if idx == len(windows) - 1:
+            e = seg_dur
+        repaired.append((text, min(s, seg_dur), min(e, seg_dur)))
+        prev_end = repaired[-1][2]
+
+    return repaired
 
 
 def _active_word_index(t_local: float, windows: list[tuple[str, float, float]]) -> int:
     if not windows:
         return -1
+
+    # Guard against early/late sticky highlights when token windows are sparse.
+    # Tight sync window to keep highlight close to spoken word timing.
+    lead_in = max(0.0, float(windows[0][1]) - 0.04)
+    tail_out = float(windows[-1][2]) + 0.04
+    if t_local < lead_in or t_local > tail_out:
+        return -1
+
     for i, (_, ws, we) in enumerate(windows):
-        if ws <= t_local <= we:
+        if (ws - 0.04) <= t_local <= (we + 0.04):
             return i
-    if t_local < windows[0][1]:
-        return 0
-    return len(windows) - 1
+    return -1
 
 
 def _make_segment_caption_fns(
@@ -1577,10 +1877,11 @@ def render_video(
         image_motion_count = 0
         micro_zoom_count = 0
         micro_zoom_strength_total = 0.0
+        video_source_cache: dict[Path, Any] = {}
         for shot in timeline_clips:
             needed = max(0.2, float(shot.timeline_end - shot.timeline_start))
             if shot.source_path.suffix.lower() in IMAGE_EXTENSIONS:
-                clip = ImageClip(str(shot.source_path)).set_duration(needed)
+                clip = _safe_image_source_clip(shot.source_path, needed, width, height, log)
                 clip = _apply_ken_burns(
                     clip,
                     zoom_ratio=0.10,
@@ -1588,9 +1889,23 @@ def render_video(
                     seed_key=f"{shot.source_path.as_posix()}|{shot.timeline_start:.3f}|{shot.timeline_end:.3f}",
                 )
                 image_motion_count += 1
+                opened_video_clips.append(clip)
             else:
-                clip = VideoFileClip(str(shot.source_path))
-            opened_video_clips.append(clip)
+                source_key = shot.source_path.resolve()
+                cached = video_source_cache.get(source_key)
+                if cached is None:
+                    cached = _safe_video_source_clip(shot.source_path, log)
+                    if cached is not None:
+                        video_source_cache[source_key] = cached
+                        opened_video_clips.append(cached)
+                if cached is None:
+                    clip = _placeholder_clip(needed, width, height)
+                    log(
+                        f"Source clip skipped: using black placeholder for {shot.source_path.name}"
+                    )
+                    opened_video_clips.append(clip)
+                else:
+                    clip = cached
 
             if clip.duration is not None and clip.duration <= 0:
                 continue
@@ -1723,7 +2038,20 @@ def render_video(
         if music_track:
             log(f"Selected music track: {music_track.name}")
             music_clip = AudioFileClip(str(music_track))
-            music_looped = audio_loop(music_clip, duration=final_duration)
+            music_start_offset = _pick_music_start_offset(
+                music_clip=music_clip,
+                voiceover_clip=voiceover_clip,
+                final_duration=final_duration,
+                subtitle_plan=subtitle_plan,
+            )
+            if music_start_offset > 0.05:
+                music_seed = _subclip(music_clip, music_start_offset, min(float(music_clip.duration), music_start_offset + final_duration))
+                log(f"Music segment: start={music_start_offset:.2f}s (adaptive section match)")
+            else:
+                music_seed = music_clip
+                log("Music segment: start=0.00s (track too short or no better section found)")
+
+            music_looped = audio_loop(music_seed, duration=final_duration)
             try:
                 mixed_music, mix_stats = _adaptive_music_mix(
                     music_clip=music_looped,
@@ -1736,7 +2064,7 @@ def render_video(
                 )
             except Exception as exc:
                 log(f"Music blend fallback: adaptive ducking failed ({exc}); using static background gain")
-                mixed_music = music_looped.volumex(0.10)
+                mixed_music = music_looped.volumex(0.07)
 
             fade_in = min(MUSIC_FADE_IN_SECONDS, max(0.06, final_duration * 0.20))
             fade_out = min(MUSIC_FADE_OUT_SECONDS, max(0.06, final_duration * 0.24))

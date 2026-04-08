@@ -1,0 +1,20 @@
+{
+  "name": "video-auto-editor-remotion-renderer",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "render": "remotion render src/index.ts AutoEditVideo"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.271",
+    "react": "18.2.0",
+    "react-dom": "18.2.0",
+    "remotion": "4.0.271"
+  },
+  "devDependencies": {
+    "@types/react": "^18.2.0",
+    "@types/react-dom": "^18.2.0",
+    "typescript": "5.6.3"
+  }
+}

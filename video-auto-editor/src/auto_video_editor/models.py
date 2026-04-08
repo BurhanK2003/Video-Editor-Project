@@ -34,6 +34,8 @@ class PlannedSegment:
     pacing: str = "fast"
     transition_type: str = "jump_cut"
     clip_length_seconds: float = 2.0
+    preferred_sources: list[str] | None = None
+    anchor_terms: list[str] | None = None
 
 
 @dataclass
@@ -56,10 +58,10 @@ class AutoEditRequest:
     clips_folder: Path | None
     output_path: Path
     music_folder: Path | None = None
-    whisper_model: str = "base"
+    whisper_model: str = "small"
     output_width: int = 1080
     output_height: int = 1920
-    fps: int = 24
+    fps: int = 30
     render_preset: str = "veryfast"
     allow_stock_fetch: bool = True
     stock_keywords: str = ""
@@ -87,4 +89,8 @@ class AutoEditRequest:
     match_scene_shortlist: int = 28
     auto_optimize_runtime: bool = True
     avoid_clip_repetition: bool = True
-    clip_repeat_cooldown: int = 8
+    clip_repeat_cooldown: int = 15
+    strict_no_repeat_within_scenes: int = 15
+    strict_relevance_guard: bool = True
+    min_scene_relevance_score: float = 0.24
+    render_engine: str = "moviepy"  # auto | remotion | moviepy

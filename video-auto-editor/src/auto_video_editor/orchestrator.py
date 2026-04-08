@@ -1,10 +1,33 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
+# === CPU Optimization for Torch/Transformers ===
+# When running on CPU (no CUDA), optimize thread usage and memory
+def _optimize_for_cpu():
+    """Configure CPU-friendly settings for torch and transformers on CPU-only systems."""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            # Use all available CPU cores for inference
+            cpu_count = int(os.cpu_count() or 4)
+            os.environ.setdefault("OMP_NUM_THREADS", str(cpu_count))
+            os.environ.setdefault("MKL_NUM_THREADS", str(cpu_count))
+            os.environ.setdefault("NUMEXPR_NUM_THREADS", str(cpu_count))
+            
+            # Enable memory-efficient inference
+            torch.set_num_threads(cpu_count)
+            torch.set_num_interop_threads(max(1, cpu_count // 2))
+    except Exception:
+        pass
+
+_optimize_for_cpu()
+
 from .assembler import build_timeline_from_selected, render_timeline
-from .audio_analyzer import analyze_audio
+from .audio_analyzer import analyze_audio, detect_music_beats
+from .ffmpeg_setup import ensure_ffmpeg_for_pydub
 from .clip_searcher import select_best_clips
 from .matcher import assign_clips, find_low_confidence_segments, list_video_clips
 from .models import AutoEditRequest
@@ -15,6 +38,10 @@ from .rhythm import apply_rhythm_sync, resolve_music_track
 from .stock_fetcher import fetch_stock_clips
 from .transition_mapper import apply_energy_and_beat_mapping
 from .transcribe import transcribe_voiceover
+
+
+def _has_valid_voiceover_file(path: Path | None) -> bool:
+    return bool(path and path.exists() and path.is_file())
 
 
 def _read_setting(name: str) -> str:
@@ -95,6 +122,65 @@ def _runtime_tuning(
     }
 
 
+def _trim_caption_silence_windows(plan: list, log: callable) -> list:
+    if not plan:
+        return plan
+
+    trimmed: list = []
+    trimmed_seconds = 0.0
+
+    for idx, seg in enumerate(plan):
+        start = max(0.0, float(getattr(seg, "start", 0.0)))
+        end = max(start, float(getattr(seg, "end", start)))
+        text = str(getattr(seg, "text", "") or "").strip()
+
+        new_end = end
+        word_tokens = list(getattr(seg, "word_tokens", None) or [])
+        if word_tokens:
+            spoken_ends = [float(getattr(w, "end", 0.0)) for w in word_tokens if str(getattr(w, "text", "") or "").strip()]
+            if spoken_ends:
+                new_end = min(end, max(spoken_ends) + 0.16)
+        elif text:
+            # Fallback estimate when per-word timings are unavailable.
+            word_count = max(1, len(re.findall(r"[a-zA-Z']+", text)))
+            estimated = start + min(max(0.55, word_count * 0.34), max(0.90, (end - start) * 0.72))
+            new_end = min(end, estimated)
+
+        if idx < len(plan) - 1:
+            next_start = max(0.0, float(getattr(plan[idx + 1], "start", end)))
+            new_end = min(new_end, max(start + 0.05, next_start - 0.04))
+
+        new_end = max(start + 0.05, min(end, new_end))
+        trimmed_seconds += max(0.0, end - new_end)
+
+        trimmed.append(
+            type(seg)(
+                start=start,
+                end=new_end,
+                text=seg.text,
+                duration=max(0.45, new_end - start),
+                transition_after=seg.transition_after,
+                transition_seconds=seg.transition_seconds,
+                emphasis=seg.emphasis,
+                highlight_phrase=seg.highlight_phrase,
+                emphasis_words=seg.emphasis_words,
+                word_tokens=seg.word_tokens,
+                visual_query=seg.visual_query,
+                emotion=seg.emotion,
+                pacing=seg.pacing,
+                transition_type=seg.transition_type,
+                clip_length_seconds=seg.clip_length_seconds,
+                preferred_sources=seg.preferred_sources,
+                anchor_terms=seg.anchor_terms,
+            )
+        )
+
+    if trimmed_seconds > 0.25:
+        log(f"Caption timing trim: removed {trimmed_seconds:.2f}s of silent subtitle hold.")
+
+    return trimmed
+
+
 def _use_advanced_clip_search(
     request: AutoEditRequest,
     *,
@@ -106,19 +192,29 @@ def _use_advanced_clip_search(
         return True
 
     cpu_count = max(1, int(os.cpu_count() or 4))
-    if cpu_count <= 6 and local_clip_count >= 90 and transcript_segments >= 14:
+    # Previous thresholds were too aggressive and skipped the path even for moderate clip libraries.
+    if cpu_count <= 4 and local_clip_count >= 220 and transcript_segments >= 24:
         return False
-    if cpu_count <= 8 and local_clip_count >= 150:
+    if cpu_count <= 6 and local_clip_count >= 320:
         return False
     return True
 
 
 def run_auto_edit(request: AutoEditRequest, log: callable) -> None:
     log("Starting auto-edit pipeline...")
+    ensure_ffmpeg_for_pydub()
 
     # Script-to-video: generate voiceover from text if no audio file was provided.
     voiceover_path = request.voiceover_path
-    if request.script_text.strip() and (not voiceover_path or not voiceover_path.exists()):
+    has_voiceover = _has_valid_voiceover_file(voiceover_path)
+    has_script = bool((request.script_text or "").strip())
+
+    if has_script and not has_voiceover:
+        if voiceover_path and voiceover_path.exists() and not voiceover_path.is_file():
+            log(
+                "Script-to-video: provided Voiceover path is not a file; "
+                "ignoring it and generating TTS audio from script."
+            )
         from .tts import generate_voiceover
         tts_out = request.output_path.with_suffix(".tts.wav")
         log("Script-to-video: generating voiceover with free TTS...")
@@ -129,17 +225,19 @@ def run_auto_edit(request: AutoEditRequest, log: callable) -> None:
             log=log,
         )
         log(f"Voiceover generated: {voiceover_path}")
-    selected_music_track = resolve_music_track(
-        request.music_folder,
-        voiceover_path=voiceover_path,
-        log=log,
-    )
+
+    if not _has_valid_voiceover_file(voiceover_path):
+        raise ValueError(
+            "No valid voiceover audio file is available. "
+            "Provide a Voiceover file, or paste Script text so TTS can generate one."
+        )
 
     audio = analyze_audio(
         voiceover_path=voiceover_path,
-        music_path=selected_music_track,
+        music_path=None,
         whisper_model=request.whisper_model,
         log=log,
+        script_text=request.script_text,
     )
     segments = audio.transcript_segments
     log(f"Transcript segments: {len(segments)}")
@@ -167,6 +265,20 @@ def run_auto_edit(request: AutoEditRequest, log: callable) -> None:
         enable_ollama_critic=bool(tuned["enable_ollama_critic"]),
     )
     log(f"Subtitle plan segments: {len(plan)}")
+
+    transcript_text = " ".join((seg.text or "") for seg in segments).strip()
+    selected_music_track = resolve_music_track(
+        request.music_folder,
+        voiceover_path=voiceover_path,
+        transcript_text=transcript_text,
+        log=log,
+    )
+    if selected_music_track is not None:
+        music_beats = detect_music_beats(selected_music_track)
+        if music_beats:
+            audio.beat_times = music_beats
+            log(f"Beat map source: selected music track ({selected_music_track.name})")
+
     clip_model = os.getenv("CLIP_MODEL", "ViT-B/32").strip() or "ViT-B/32"
     pexels_key = _read_setting("PEXELS_API_KEY")
     pixabay_key = _read_setting("PIXABAY_API_KEY")
@@ -187,6 +299,8 @@ def run_auto_edit(request: AutoEditRequest, log: callable) -> None:
                 pexels_key=pexels_key,
                 pixabay_key=pixabay_key,
                 clip_model_name=clip_model,
+                clip_repeat_cooldown=max(2, int(request.clip_repeat_cooldown)),
+                strict_no_repeat_within_scenes=max(0, int(request.strict_no_repeat_within_scenes)),
                 log=log,
             )
         except Exception as exc:
@@ -214,7 +328,7 @@ def run_auto_edit(request: AutoEditRequest, log: callable) -> None:
                     clip_paths=local_clips,
                     log=log,
                     min_best_score=0.60,
-                    max_segments=10,
+                    max_segments=max(12, min(30, int(len(plan) * 0.75))),
                     scene_shortlist=int(tuned["match_scene_shortlist"]),
                 )
                 if not stock_plan and (pexels_key or pixabay_key or request.stock_keywords.strip()):
@@ -232,6 +346,7 @@ def run_auto_edit(request: AutoEditRequest, log: callable) -> None:
                     height=request.output_height,
                     keywords_override=request.stock_keywords,
                     log=log,
+                    full_plan_size=len(plan),
                 )
                 seen = {p.resolve() for p in clips}
                 for path in stock_clips:
@@ -256,19 +371,24 @@ def run_auto_edit(request: AutoEditRequest, log: callable) -> None:
             scene_shortlist=int(tuned["match_scene_shortlist"]),
             avoid_clip_repetition=request.avoid_clip_repetition,
             clip_repeat_cooldown=request.clip_repeat_cooldown,
+            strict_no_repeat_within_scenes=max(0, int(request.strict_no_repeat_within_scenes)),
+            strict_relevance_guard=bool(request.strict_relevance_guard),
+            min_scene_relevance_score=max(-0.2, float(request.min_scene_relevance_score)),
         )
         timeline = apply_rhythm_sync(
             timeline=timeline,
-            voiceover_path=request.voiceover_path,
+            voiceover_path=voiceover_path,
             music_path=selected_music_track,
+            subtitle_plan=plan,
             log=log,
         )
 
     log(f"Timeline shots: {len(timeline)}")
+    caption_plan = _trim_caption_silence_windows(plan, log)
 
     render_timeline(
         timeline=timeline,
-        subtitle_plan=plan,
+        subtitle_plan=caption_plan,
         voiceover_path=voiceover_path,
         output_path=request.output_path,
         width=request.output_width,
@@ -291,12 +411,13 @@ def run_auto_edit(request: AutoEditRequest, log: callable) -> None:
         cta_text=request.cta_text,
         logo_path=request.logo_path,
         enable_progress_bar=request.enable_progress_bar,
+        render_engine=request.render_engine,
         log=log,
     )
 
     report = build_export_quality_report(
         timeline_clips=timeline,
-        subtitle_plan=plan,
+        subtitle_plan=caption_plan,
         output_path=request.output_path,
     )
     report_json, report_md = write_export_quality_report(request.output_path, report)

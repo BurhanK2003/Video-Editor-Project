@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import queue
 import threading
 from pathlib import Path
@@ -29,6 +30,40 @@ CAPTION_STYLE_MAP = {
 
 AUDIO_FILE_TYPES = "*.wav *.mp3 *.m4a *.aac *.flac *.ogg"
 
+AI_SKILL_PRESET_MAP: dict[str, dict[str, str]] = {
+    "Disabled": {
+        "OLLAMA_SKILLS_ENABLED": "0",
+    },
+    "Claude Balanced": {
+        "OLLAMA_SKILLS_ENABLED": "1",
+        "OLLAMA_SKILL_SCENE": "claude_scene",
+        "OLLAMA_SKILL_JSON": "claude_json",
+        "OLLAMA_SKILL_RERANK": "claude_rerank",
+        "OLLAMA_SKILL_VISUAL": "claude_visual",
+    },
+    "Claude Strict JSON": {
+        "OLLAMA_SKILLS_ENABLED": "1",
+        "OLLAMA_SKILL_SCENE": "claude_scene",
+        "OLLAMA_SKILL_JSON": "claude_json",
+        "OLLAMA_SKILL_RERANK": "claude_rerank",
+        "OLLAMA_SKILL_VISUAL": "claude_visual",
+    },
+    "Claude Cinematic": {
+        "OLLAMA_SKILLS_ENABLED": "1",
+        "OLLAMA_SKILL_SCENE": "claude_scene",
+        "OLLAMA_SKILL_JSON": "claude_json",
+        "OLLAMA_SKILL_RERANK": "claude_rerank",
+        "OLLAMA_SKILL_VISUAL": "claude_visual",
+    },
+}
+
+VISUAL_PROMPT_MODE_MAP = {
+    "Off": "disabled",
+    "Fast Smart": "fast-smart",
+    "Balanced": "balanced",
+    "Quality": "quality",
+}
+
 
 class AutoEditorApp:
     _DEFAULT_OUTPUT_PATH = str((Path.cwd() / "output" / "edited_video.mp4").resolve())
@@ -53,16 +88,16 @@ class AutoEditorApp:
         self.render_speed_var = tk.StringVar(value="Fast")
         self.allow_stock_fetch_var = tk.BooleanVar(value=True)
         self.transition_style_var = tk.StringVar(value="Professional Weighted")
-        self.transition_duration_var = tk.DoubleVar(value=0.22)
+        self.transition_duration_var = tk.DoubleVar(value=0.16)
         self.caption_style_var = tk.StringVar(value="Bold Stroke")
         self.whisper_model_var = tk.StringVar(value="base")
         self.caption_position_ratio_var = tk.DoubleVar(value=0.54)
-        self.caption_max_lines_var = tk.IntVar(value=3)
+        self.caption_max_lines_var = tk.IntVar(value=2)
         self.caption_font_scale_var = tk.DoubleVar(value=1.00)
-        self.caption_pop_scale_var = tk.DoubleVar(value=1.00)
+        self.caption_pop_scale_var = tk.DoubleVar(value=1.18)
         self.adaptive_safe_zones_var = tk.BooleanVar(value=True)
         self.karaoke_highlight_var = tk.BooleanVar(value=True)
-        self.enable_motion_overlays_var = tk.BooleanVar(value=False)
+        self.enable_motion_overlays_var = tk.BooleanVar(value=True)
         self.stat_badge_text_var = tk.StringVar()
         self.cta_text_var = tk.StringVar()
         self.logo_path_var = tk.StringVar()
@@ -74,12 +109,15 @@ class AutoEditorApp:
         self.script_text_var = tk.StringVar()
         self.script_voice_var = tk.StringVar(value="en-US-AriaNeural")
         self.enable_ollama_scene_planning_var = tk.BooleanVar(value=True)
-        self.ollama_scene_budget_var = tk.IntVar(value=8)
+        self.ollama_scene_budget_var = tk.IntVar(value=6)
         self.enable_ollama_critic_var = tk.BooleanVar(value=True)
-        self.match_scene_shortlist_var = tk.IntVar(value=28)
+        self.match_scene_shortlist_var = tk.IntVar(value=20)
         self.auto_optimize_runtime_var = tk.BooleanVar(value=True)
         self.avoid_clip_repetition_var = tk.BooleanVar(value=True)
-        self.clip_repeat_cooldown_var = tk.IntVar(value=8)
+        self.clip_repeat_cooldown_var = tk.IntVar(value=15)
+        self.strict_no_repeat_within_scenes_var = tk.IntVar(value=15)
+        self.ai_skill_preset_var = tk.StringVar(value="Claude Balanced")
+        self.visual_prompt_mode_var = tk.StringVar(value="Fast Smart")
 
         self._log_queue: queue.Queue[str] = queue.Queue()
         self._worker_thread: threading.Thread | None = None
@@ -210,7 +248,7 @@ class AutoEditorApp:
         )
         ttk.Label(
             batch,
-            text="CSV columns: voiceover/filename, title, keywords, caption_style, transition_style",
+            text="CSV columns: voiceover/filename, title, keywords, caption_style, transition_style, script or script_file",
             foreground="grey",
         ).pack(anchor="w", padx=4, pady=(2, 4))
 
@@ -326,6 +364,39 @@ class AutoEditorApp:
         ttk.Label(settings, text="Repeat Cooldown").grid(row=10, column=0, padx=8, pady=6, sticky="w")
         ttk.Spinbox(settings, from_=2, to=24, textvariable=self.clip_repeat_cooldown_var, width=10).grid(
             row=10, column=1, padx=8, pady=6, sticky="w"
+        )
+
+        ttk.Label(settings, text="Strict No-Repeat Window").grid(row=10, column=2, padx=8, pady=6, sticky="w")
+        ttk.Spinbox(settings, from_=0, to=24, textvariable=self.strict_no_repeat_within_scenes_var, width=10).grid(
+            row=10, column=3, padx=8, pady=6, sticky="w"
+        )
+
+        ttk.Label(settings, text="0 = off, N = never reuse a clip within last N scenes (unless exhausted)", foreground="grey").grid(
+            row=11, column=0, columnspan=6, padx=8, pady=(0, 6), sticky="w"
+        )
+
+        ttk.Label(settings, text="AI Skill Preset").grid(row=12, column=0, padx=8, pady=6, sticky="w")
+        ttk.Combobox(
+            settings,
+            textvariable=self.ai_skill_preset_var,
+            values=list(AI_SKILL_PRESET_MAP.keys()),
+            state="readonly",
+            width=20,
+        ).grid(row=12, column=1, padx=8, pady=6, sticky="w")
+        ttk.Label(settings, text="Controls Ollama Claude-style skill prompts", foreground="grey").grid(
+            row=12, column=2, columnspan=2, padx=8, pady=6, sticky="w"
+        )
+
+        ttk.Label(settings, text="Visual Prompt Mode").grid(row=13, column=0, padx=8, pady=6, sticky="w")
+        ttk.Combobox(
+            settings,
+            textvariable=self.visual_prompt_mode_var,
+            values=list(VISUAL_PROMPT_MODE_MAP.keys()),
+            state="readonly",
+            width=20,
+        ).grid(row=13, column=1, padx=8, pady=6, sticky="w")
+        ttk.Label(settings, text="Fast Smart = short Ollama budget, then heuristic fallback", foreground="grey").grid(
+            row=13, column=2, columnspan=4, padx=8, pady=6, sticky="w"
         )
 
         subtitle_style = ttk.LabelFrame(controls_frame, text="Subtitle Styling Editor", padding=8)
@@ -646,6 +717,8 @@ class AutoEditorApp:
             auto_optimize_runtime=self.auto_optimize_runtime_var.get(),
             avoid_clip_repetition=self.avoid_clip_repetition_var.get(),
             clip_repeat_cooldown=max(2, int(self.clip_repeat_cooldown_var.get())),
+            strict_no_repeat_within_scenes=max(0, int(self.strict_no_repeat_within_scenes_var.get())),
+            render_engine="moviepy",
         )
 
     def _start_auto_edit(self) -> None:
@@ -667,6 +740,7 @@ class AutoEditorApp:
 
         def worker() -> None:
             try:
+                self._apply_ai_skill_preset_env(log=lambda msg: self._log_queue.put(msg))
                 run_auto_edit(request, log=lambda msg: self._log_queue.put(msg))
                 self.root.after(0, self._on_success, str(request.output_path))
             except Exception as exc:
@@ -731,6 +805,8 @@ class AutoEditorApp:
             auto_optimize_runtime=self.auto_optimize_runtime_var.get(),
             avoid_clip_repetition=self.avoid_clip_repetition_var.get(),
             clip_repeat_cooldown=max(2, int(self.clip_repeat_cooldown_var.get())),
+            strict_no_repeat_within_scenes=max(0, int(self.strict_no_repeat_within_scenes_var.get())),
+            render_engine="moviepy",
         )
 
     def _start_batch_auto_edit(self) -> None:
@@ -774,6 +850,7 @@ class AutoEditorApp:
 
         def worker() -> None:
             try:
+                self._apply_ai_skill_preset_env(log=lambda msg: self._log_queue.put(msg))
                 summary = run_batch_auto_edit(
                     base_request=base_request,
                     voiceovers_folder=voiceovers_folder,
@@ -837,25 +914,28 @@ class AutoEditorApp:
         self.render_speed_var.set("Fast")
         self.allow_stock_fetch_var.set(True)
         self.transition_style_var.set("Professional Weighted")
-        self.transition_duration_var.set(0.22)
+        self.transition_duration_var.set(0.16)
         self.caption_style_var.set("Bold Stroke")
         self.whisper_model_var.set("base")
         self.caption_position_ratio_var.set(0.54)
-        self.caption_max_lines_var.set(3)
+        self.caption_max_lines_var.set(2)
         self.caption_font_scale_var.set(1.00)
-        self.caption_pop_scale_var.set(1.00)
+        self.caption_pop_scale_var.set(1.18)
         self.adaptive_safe_zones_var.set(True)
         self.karaoke_highlight_var.set(True)
-        self.enable_motion_overlays_var.set(False)
+        self.enable_motion_overlays_var.set(True)
         self.enable_progress_bar_var.set(True)
         self.script_voice_var.set("en-US-AriaNeural")
         self.enable_ollama_scene_planning_var.set(True)
-        self.ollama_scene_budget_var.set(8)
+        self.ollama_scene_budget_var.set(6)
         self.enable_ollama_critic_var.set(True)
-        self.match_scene_shortlist_var.set(28)
+        self.match_scene_shortlist_var.set(20)
         self.auto_optimize_runtime_var.set(True)
         self.avoid_clip_repetition_var.set(True)
-        self.clip_repeat_cooldown_var.set(8)
+        self.clip_repeat_cooldown_var.set(15)
+        self.strict_no_repeat_within_scenes_var.set(15)
+        self.ai_skill_preset_var.set("Claude Balanced")
+        self.visual_prompt_mode_var.set("Fast Smart")
 
         # Clear script text editor and log panel.
         self.script_text_widget.delete("1.0", "end")
@@ -863,6 +943,33 @@ class AutoEditorApp:
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
         self._append_log("Reset to defaults.")
+
+    def _apply_ai_skill_preset_env(self, log: callable | None = None) -> None:
+        preset = str(self.ai_skill_preset_var.get() or "Claude Balanced").strip()
+        config = AI_SKILL_PRESET_MAP.get(preset, AI_SKILL_PRESET_MAP["Claude Balanced"])
+        visual_mode = VISUAL_PROMPT_MODE_MAP.get(str(self.visual_prompt_mode_var.get() or "Fast Smart").strip(), "fast-smart")
+
+        # Clear known keys first so switching presets is deterministic.
+        for key in [
+            "OLLAMA_SKILLS_ENABLED",
+            "OLLAMA_SKILL_SCENE",
+            "OLLAMA_SKILL_JSON",
+            "OLLAMA_SKILL_RERANK",
+            "OLLAMA_SKILL_VISUAL",
+            "OLLAMA_VISUAL_PROMPT_MODE",
+        ]:
+            os.environ.pop(key, None)
+
+        for key, value in config.items():
+            os.environ[key] = str(value)
+
+        os.environ["OLLAMA_VISUAL_PROMPT_MODE"] = visual_mode
+
+        if log:
+            log(
+                "AI skill preset applied: "
+                f"{preset} (skills={'on' if os.environ.get('OLLAMA_SKILLS_ENABLED') == '1' else 'off'}, visual={visual_mode})"
+            )
 
 
 def run_app() -> None:

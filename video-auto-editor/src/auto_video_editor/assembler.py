@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .clip_searcher import SelectedClip
 from .models import PlannedSegment, TimelineClip
+from .remotion_renderer import render_video_remotion
 from .renderer import render_video
 
 
@@ -59,7 +60,35 @@ def render_timeline(
     logo_path,
     enable_progress_bar: bool,
     log: callable,
+    render_engine: str = "auto",
 ) -> None:
+    backend = str(render_engine or "auto").strip().lower()
+    remotion_used = False
+
+    # Keep MoviePy as the default renderer. Remotion is opt-in only.
+    if backend == "remotion":
+        remotion_used = render_video_remotion(
+            timeline_clips=timeline,
+            subtitle_plan=subtitle_plan,
+            voiceover_path=voiceover_path,
+            output_path=output_path,
+            width=width,
+            height=height,
+            fps=fps,
+            render_preset=render_preset,
+            music_track=music_track,
+            caption_style=caption_style,
+            caption_position_ratio=caption_position_ratio,
+            caption_max_lines=caption_max_lines,
+            caption_font_scale=caption_font_scale,
+            caption_pop_scale=caption_pop_scale,
+            enable_karaoke_highlight=enable_karaoke_highlight,
+            log=log,
+        )
+
+    if remotion_used:
+        return
+
     render_video(
         timeline_clips=timeline,
         subtitle_plan=subtitle_plan,

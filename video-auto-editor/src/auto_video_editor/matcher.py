@@ -1,11 +1,32 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import re
 from pathlib import Path
+from urllib.request import Request, urlopen
 
-from .models import PlannedSegment, TimelineClip
+import numpy
+
+from .models import PlannedSegment, TimelineClip, WordToken
+from .ollama_skills import wrap_ollama_prompt
+
+# Keep FFmpeg/OpenCV decoder warnings quiet for mildly corrupted H.264 clips.
+os.environ.setdefault("IMAGEIO_FFMPEG_LOGLEVEL", "error")
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+
+
+def _decode_ffmpeg_params() -> list[str]:
+    return [
+        "-loglevel",
+        "error",
+        "-fflags",
+        "+discardcorrupt",
+        "-err_detect",
+        "ignore_err",
+    ]
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -124,6 +145,20 @@ STOP_WORDS = {
     "weve",
     "youll",
     "almost",
+    "ever",
+    "hey",
+    "literally",
+    "uh",
+    "um",
+    "hmm",
+    "huh",
+    "yeah",
+    "yep",
+    "nope",
+    "kinda",
+    "sorta",
+    "gonna",
+    "wanna",
 }
 NON_VISUAL_TERMS = {
     "memory",
@@ -221,6 +256,96 @@ HIGH_VALUE_SUBJECT_TERMS = {
     "insect",
     "animal",
 }
+OVERUSED_VISUAL_TERMS = {
+    "eye",
+    "eyes",
+    "face",
+    "faces",
+    "portrait",
+    "hue",
+    "color",
+    "colours",
+    "colors",
+}
+BLOCKED_VISUAL_TERMS = {
+    "rainbow",
+    "prism",
+    "prismatic",
+    "iridescent",
+    "multicolor",
+    "multicolour",
+}
+BLOCKED_CLIP_FILENAMES = {
+    "ai_qwen_3bde511b6708.mp4",
+    "openverse_73e4a563-adfd-4aaf-b779-c2c541d76716.jpg",
+    "pexels_8496458.mp4",
+    "pexels_photo_11334801.jpg",
+    "ytcc_rpvwehxjuhk.f399.mp4",
+    "ytcc_rpvwehxjuhk.mp4",
+    "ytcc_5fkzn5b_xci.f399.mp4",
+}
+SCIENCE_INTENT_TERMS = {
+    "brain",
+    "cell",
+    "cells",
+    "neuron",
+    "neurons",
+    "circadian",
+    "rhythm",
+    "melatonin",
+    "hormone",
+    "biology",
+    "biological",
+    "medical",
+    "anatomy",
+    "health",
+    "heartbeat",
+    "heart",
+    "blood",
+    "signal",
+    "signals",
+    "electricity",
+    "electrical",
+    "nervous",
+    "system",
+    "systems",
+    "hydration",
+    "dehydration",
+    "cytoplasm",
+    "molecule",
+    "molecules",
+    "dna",
+}
+SCIENCE_VISUAL_TERMS = {
+    "brain",
+    "cell",
+    "cells",
+    "neuron",
+    "neurons",
+    "synapse",
+    "medical",
+    "hospital",
+    "doctor",
+    "lab",
+    "laboratory",
+    "microscope",
+    "science",
+    "biology",
+    "anatomy",
+    "skeleton",
+    "heartbeat",
+    "heart",
+    "blood",
+    "molecule",
+    "molecules",
+    "dna",
+    "clock",
+    "sleep",
+    "light",
+    "water",
+    "macro",
+    "abstract",
+}
 COMPOUND_SUBJECT_HEADS = {
     "beetle",
     "penguin",
@@ -265,12 +390,98 @@ WOMEN_TERMS = {
     "her",
     "she",
 }
+WOMEN_TERMS_PATTERN = re.compile(r"\b(woman|women|female|girl|girls|lady|ladies|mother|mom|wife|bride|she|her)\b")
+TALKING_HEAD_TERMS = {
+    "talking",
+    "speaking",
+    "speaker",
+    "interview",
+    "podcast",
+    "vlog",
+    "microphone",
+    "mouth",
+    "lips",
+    "dialog",
+    "dialogue",
+    "narrator",
+    "speech",
+    "talk",
+}
+TALKING_HEAD_PATTERN = re.compile(
+    r"\b(talking head|interview|podcast|vlog|speaker|speaking|talking|narrator|microphone|dialogue?)\b"
+)
+FACE_TERMS = {
+    "face",
+    "faces",
+    "portrait",
+    "portraits",
+    "headshot",
+    "headshots",
+    "selfie",
+    "closeup",
+    "close-up",
+    "child",
+    "children",
+    "kid",
+    "kids",
+    "baby",
+    "babies",
+    "toddler",
+    "toddlers",
+    "person",
+    "people",
+    "human",
+    "humans",
+    "man",
+    "men",
+    "male",
+}
+FACE_PATTERN = re.compile(
+    r"\b(face|faces|portrait|portraits|headshot|headshots|selfie|close-?up|child|children|kid|kids|baby|babies|toddler|toddlers|person|people|human|humans|man|men|male)\b"
+)
+VULGAR_TERMS = {
+    "nsfw",
+    "naked",
+    "nude",
+    "nudity",
+    "topless",
+    "shirtless",
+    "bare",
+    "barechest",
+    "bare-chest",
+    "torso",
+    "lingerie",
+    "bra",
+    "bikini",
+    "swimsuit",
+    "underwear",
+    "cleavage",
+    "sexy",
+    "erotic",
+    "sensual",
+    "hentai",
+    "ecchi",
+    "pinup",
+    "boudoir",
+    "fetish",
+    "skimpy",
+}
+VULGAR_PATTERN = re.compile(
+    r"\b(nsfw|naked|nude|nudity|topless|shirtless|bare\s*chest|torso|lingerie|bra|bikini|swimsuit|underwear|cleavage|sexy|erotic|sensual|hentai|ecchi|pinup|boudoir|fetish|skimpy|anime\s+(girl|woman))\b"
+)
 
 _CLIP_MODEL_CACHE = None
 _CLIP_PROCESSOR_CACHE = None
 _CLIP_BACKEND_FAILED = False
 _EMBEDDER_CACHE = None
 _EMBEDDER_BACKEND_FAILED = False
+_OLLAMA_RERANK_CACHE: dict[str, list[int]] = {}
+
+OLLAMA_RERANK_MAX_CANDIDATES = 10
+OLLAMA_RERANK_MAX_SCENES = 8
+OLLAMA_RERANK_MODEL_SETTING = "OLLAMA_RERANK_MODEL"
+OLLAMA_RERANK_MODEL_CANDIDATES = ("qwen3:latest",)
+_OLLAMA_WORKING_RERANK_MODEL: str | None = None
 
 NLIY_PHRASE = "nature lives in you"
 NLIY_ALLOWED_NAME_FRAGMENTS = {
@@ -426,6 +637,89 @@ def _clip_metadata_text(clip_path: Path) -> str:
     return " ".join(parts)
 
 
+def _clip_metadata_dict(clip_path: Path) -> dict:
+    sidecar = clip_path.with_suffix(clip_path.suffix + ".json")
+    if not sidecar.exists():
+        return {}
+    try:
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
+    except Exception:
+        return {}
+
+
+def _clip_source_hint(clip_path: Path) -> str:
+    metadata = _clip_metadata_dict(clip_path)
+    provider = str(metadata.get("provider") or "").strip().lower()
+    if not provider:
+        if "_stock_cache" in str(clip_path):
+            return "stock"
+        return "local"
+    if "pexels" in provider:
+        return "pexels"
+    if "pixabay" in provider:
+        return "pixabay"
+    if "openverse" in provider:
+        return "openverse"
+    if "youtube" in provider:
+        return "youtube-cc"
+    if "ai" in provider or "ollama" in provider or "qwen" in provider:
+        return "ai-qwen"
+    return "stock"
+
+
+def _talking_head_penalty(scene_tokens: set[str], clip_tokens: set[str], clip_text: str) -> float:
+    if not clip_tokens:
+        return 0.0
+    talk_terms = {
+        "talking", "speaking", "speaker", "interview", "podcast", "vlog", "voiceover",
+        "microphone", "mouth", "lips", "dialog", "dialogue", "narrator", "speech", "said", "say",
+    }
+    clip_hits = len(clip_tokens.intersection(talk_terms))
+    if clip_hits <= 0:
+        return 0.0
+
+    if scene_tokens.intersection(talk_terms):
+        return -0.02 * clip_hits
+
+    visual_human_terms = {"human", "person", "people", "face", "eyes", "skin", "hand", "hands", "body"}
+    if clip_tokens.intersection(visual_human_terms):
+        return -0.55 - min(0.25, 0.06 * clip_hits)
+    if any(term in clip_text.lower() for term in ("interview", "podcast", "voiceover", "talking head", "speaker")):
+        return -0.70
+    return -0.40
+
+
+def _blocked_visual_penalty(clip_tokens: set[str], clip_text: str) -> float:
+    if not clip_tokens:
+        return 0.0
+    if clip_tokens.intersection(BLOCKED_VISUAL_TERMS):
+        return -1.35
+    lowered = clip_text.lower()
+    if any(term in lowered for term in BLOCKED_VISUAL_TERMS):
+        return -1.35
+    return 0.0
+
+
+def _source_alignment_bonus(preferred_sources: list[str] | None, clip_source: str) -> float:
+    if not preferred_sources:
+        return 0.0
+
+    normalized = [str(item).strip().lower() for item in preferred_sources if str(item).strip()]
+    if not normalized:
+        return 0.0
+
+    if clip_source in normalized:
+        rank = normalized.index(clip_source)
+        return max(0.0, 0.18 - rank * 0.03)
+
+    if clip_source == "local" and "local" not in normalized:
+        return -0.12
+    if clip_source != "local" and "local" in normalized:
+        return 0.03
+    return -0.05
+
+
 def _clip_description(clip_path: Path) -> str:
     stem_text = re.sub(r"[_\-]+", " ", clip_path.stem.lower())
     metadata_text = _clip_metadata_text(clip_path)
@@ -437,6 +731,40 @@ def _clip_description(clip_path: Path) -> str:
 def _tokenize(text: str) -> set[str]:
     words = re.findall(r"[a-zA-Z']+", text.lower())
     return {w for w in words if len(w) > 2 and w not in STOP_WORDS and w not in NON_VISUAL_TERMS}
+
+
+def _contains_women_subject(clip_tokens: set[str], clip_text: str) -> bool:
+    if clip_tokens.intersection(WOMEN_TERMS):
+        return True
+    return WOMEN_TERMS_PATTERN.search((clip_text or "").lower()) is not None
+
+
+def _contains_talking_human_subject(clip_tokens: set[str], clip_text: str) -> bool:
+    if clip_tokens.intersection(TALKING_HEAD_TERMS):
+        return True
+    return TALKING_HEAD_PATTERN.search((clip_text or "").lower()) is not None
+
+
+def _contains_face_or_person_subject(clip_tokens: set[str], clip_text: str) -> bool:
+    if clip_tokens.intersection(FACE_TERMS):
+        return True
+    return FACE_PATTERN.search((clip_text or "").lower()) is not None
+
+
+def _contains_vulgar_subject(clip_tokens: set[str], clip_text: str) -> bool:
+    if clip_tokens.intersection(VULGAR_TERMS):
+        return True
+    return VULGAR_PATTERN.search((clip_text or "").lower()) is not None
+
+
+def _normalized_anchor_terms(raw: object) -> list[str]:
+    terms: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            token = re.sub(r"\s+", " ", str(item or "")).strip().lower()
+            if token and token not in terms:
+                terms.append(token)
+    return terms
 
 
 def _normalize_name_token(value: str) -> str:
@@ -499,9 +827,14 @@ def _extract_subject_candidates_from_text(text: str, max_terms: int = 8) -> list
     return ordered
 
 
-def _extract_scene_subject_terms(scene_text: str, scene_query: str) -> list[str]:
+def _extract_scene_subject_terms(
+    scene_text: str,
+    scene_query: str,
+    anchor_terms: list[str] | None = None,
+) -> list[str]:
     extracted = _extract_subject_candidates_from_text(scene_text, max_terms=8)
     extracted.extend(_extract_subject_candidates_from_text(scene_query, max_terms=6))
+    extracted.extend(_normalized_anchor_terms(anchor_terms))
 
     tokens: list[str] = []
     for raw in suggest_scene_keywords(scene_text, max_keywords=8) + suggest_scene_keywords(scene_query, max_keywords=8):
@@ -559,6 +892,32 @@ def _subject_alignment_score(scene_subject_terms: list[str], clip_singular: set[
     return min(0.80, 0.45 + (match_count - 1) * 0.16)
 
 
+def _anchor_alignment_score(anchor_terms: list[str], clip_tokens: set[str], clip_text: str) -> float:
+    anchors = [term for term in _normalized_anchor_terms(anchor_terms) if term]
+    if not anchors:
+        return 0.0
+
+    clip_lower = (clip_text or "").lower()
+    match_count = 0
+    exact_count = 0
+    for term in anchors:
+        if " " in term:
+            if term in clip_lower:
+                match_count += 1
+                exact_count += 1
+                continue
+            parts = {_singularize_token(part) for part in re.findall(r"[a-zA-Z']+", term)}
+            if parts and parts.issubset(clip_tokens):
+                match_count += 1
+        else:
+            if _singularize_token(term) in clip_tokens:
+                match_count += 1
+
+    if match_count <= 0:
+        return -1.25
+    return min(1.0, 0.45 + (match_count - 1) * 0.18 + exact_count * 0.10)
+
+
 def _women_presence_penalty(scene_tokens: set[str], clip_tokens: set[str]) -> float:
     """Penalize women-centric clips unless the scene text explicitly asks for that subject."""
     if not clip_tokens.intersection(WOMEN_TERMS):
@@ -566,6 +925,24 @@ def _women_presence_penalty(scene_tokens: set[str], clip_tokens: set[str]) -> fl
     if scene_tokens.intersection(WOMEN_TERMS):
         return 0.0
     return -0.80
+
+
+def _science_alignment_score_fast(scene_tokens: set[str], clip_tokens: set[str]) -> float:
+    """Bias science/health narration away from generic wildlife visuals when possible."""
+    intent_hits = len(scene_tokens.intersection(SCIENCE_INTENT_TERMS))
+    if intent_hits < 2:
+        return 0.0
+
+    science_hits = len(clip_tokens.intersection(SCIENCE_VISUAL_TERMS))
+    wildlife_hits = len(clip_tokens.intersection(HIGH_VALUE_SUBJECT_TERMS))
+
+    score = min(0.44, science_hits * 0.11)
+    if science_hits <= 0 and wildlife_hits > 0:
+        score -= min(0.80, 0.22 * wildlife_hits)
+    elif science_hits <= 1 and wildlife_hits >= 3:
+        score -= 0.26
+
+    return score
 
 
 def _lexical_similarity(a: str, b: str) -> float:
@@ -578,17 +955,148 @@ def _lexical_similarity(a: str, b: str) -> float:
     return intersection / max(1, union)
 
 
+def _safe_json_object_from_text(text: str) -> dict | None:
+    try:
+        payload = json.loads(text)
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        pass
+    match = re.search(r"\{[\s\S]*\}", text)
+    if not match:
+        return None
+    try:
+        payload = json.loads(match.group(0))
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def _ollama_rerank_shortlist(
+    scene_text: str,
+    scene_query: str,
+    shortlist_descriptions: list[str],
+    log: callable | None,
+) -> list[int]:
+    global _OLLAMA_WORKING_RERANK_MODEL
+
+    if not shortlist_descriptions:
+        return []
+
+    cache_key = (
+        f"rerank:v1|{scene_text.lower().strip()}|{scene_query.lower().strip()}|"
+        + "|".join(shortlist_descriptions)
+    )
+    cached = _OLLAMA_RERANK_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    prompt_lines = [
+        "You are selecting the best stock footage candidates for one narration scene.",
+        "Return JSON only with this schema: {\"order\":[0,1,2]}",
+        "Rules:",
+        "- Only include candidate indices from the provided list.",
+        "- Rank most visually relevant first.",
+        "- Prefer concrete subject and action matches.",
+        f"Narration: {scene_text}",
+        f"Scene query: {scene_query}",
+        "Candidates:",
+    ]
+    for idx, desc in enumerate(shortlist_descriptions):
+        compact = " ".join((desc or "").split())[:180]
+        prompt_lines.append(f"{idx}: {compact}")
+    prompt = wrap_ollama_prompt("\n".join(prompt_lines), channel="rerank")
+
+    configured_model = os.getenv(OLLAMA_RERANK_MODEL_SETTING, "").strip()
+    candidates: list[str] = []
+    for model_name in [_OLLAMA_WORKING_RERANK_MODEL, configured_model, *OLLAMA_RERANK_MODEL_CANDIDATES]:
+        token = str(model_name or "").strip()
+        if token and token not in candidates:
+            candidates.append(token)
+
+    parsed: dict | None = None
+    for model_name in candidates:
+        payload = json.dumps(
+            {
+                "model": model_name,
+                "prompt": prompt,
+                "stream": False,
+                "format": "json",
+                "options": {"temperature": 0.2, "num_predict": 140},
+            }
+        ).encode("utf-8")
+        try:
+            req = Request(
+                "http://localhost:11434/api/generate",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=5) as resp:
+                response_obj = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            continue
+
+        raw_text = str(response_obj.get("response") or "").strip()
+        parsed_candidate = _safe_json_object_from_text(raw_text)
+        if isinstance(parsed_candidate, dict):
+            _OLLAMA_WORKING_RERANK_MODEL = model_name
+            parsed = parsed_candidate
+            break
+
+    if not isinstance(parsed, dict):
+        _OLLAMA_RERANK_CACHE[cache_key] = []
+        return []
+
+    raw_order = parsed.get("order")
+    if not isinstance(raw_order, list):
+        _OLLAMA_RERANK_CACHE[cache_key] = []
+        return []
+
+    max_idx = len(shortlist_descriptions) - 1
+    clean_order: list[int] = []
+    seen: set[int] = set()
+    for item in raw_order:
+        try:
+            idx = int(item)
+        except Exception:
+            continue
+        if idx < 0 or idx > max_idx or idx in seen:
+            continue
+        seen.add(idx)
+        clean_order.append(idx)
+
+    _OLLAMA_RERANK_CACHE[cache_key] = clean_order
+    if clean_order and log:
+        log(f"AI scene rerank: shortlist refined (top={clean_order[0]})")
+    return clean_order
+
+
 def _load_clip_backend(log: callable | None):
     """Load CLIP for actual frame-level visual matching (best quality, free, local).
 
     Returns (model, processor) or (None, None) if unavailable.
     Requires: pip install transformers torch
+    
+    Note: CLIP is expensive on CPU (slow frame embedding). On CPU-only systems,
+    use sentence-transformers text embedding instead for better speed.
     """
     global _CLIP_MODEL_CACHE, _CLIP_PROCESSOR_CACHE, _CLIP_BACKEND_FAILED
     if _CLIP_MODEL_CACHE is not None and _CLIP_PROCESSOR_CACHE is not None:
         return _CLIP_MODEL_CACHE, _CLIP_PROCESSOR_CACHE
     if _CLIP_BACKEND_FAILED:
         return None, None
+
+    # Skip CLIP on CPU systems: it's very slow on CPU (300+ seconds for 500 frames)
+    # Sentence-transformers is much faster for text matching and nearly as accurate.
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            if log:
+                log("CPU-only system detected; skipping CLIP (slow on CPU). Using sentence-transformers instead.")
+            _CLIP_BACKEND_FAILED = True
+            return None, None
+    except Exception:
+        pass
 
     try:
         from transformers import CLIPModel, CLIPProcessor
@@ -618,20 +1126,24 @@ def _load_clip_backend(log: callable | None):
         return None, None
 
 
-def _sample_keyframes(path: Path, n: int = 3) -> "list[np.ndarray]":
+def _sample_keyframes(path: Path, n: int = 3) -> list:
     """Sample n evenly-spaced frames from a video, or return the image itself."""
-    import numpy as np
-    frames: list[np.ndarray] = []
+    frames: list = []
     try:
         if path.suffix.lower() in IMAGE_EXTENSIONS:
             from PIL import Image
-            frames.append(np.array(Image.open(str(path)).convert("RGB")))
+            frames.append(numpy.array(Image.open(str(path)).convert("RGB")))
             return frames
         try:
             from moviepy.editor import VideoFileClip
         except Exception:
             from moviepy import VideoFileClip
-        with VideoFileClip(str(path)) as vc:
+        ffmpeg_params = _decode_ffmpeg_params()
+        try:
+            vc_ctx = VideoFileClip(str(path), audio=False, ffmpeg_params=ffmpeg_params)
+        except TypeError:
+            vc_ctx = VideoFileClip(str(path), audio=False)
+        with vc_ctx as vc:
             dur = float(vc.duration or 0.0)
             if dur <= 0:
                 return frames
@@ -648,13 +1160,13 @@ def _sample_keyframes(path: Path, n: int = 3) -> "list[np.ndarray]":
     return frames
 
 
-def _build_clip_image_embedding(model, processor, path: Path, cache_dir: Path) -> "np.ndarray | None":
+def _build_clip_image_embedding(model, processor, path: Path, cache_dir: Path):
     """
     CLIP image embedding for a clip, averaged over multiple keyframes.
     Cache key includes both file size and mtime so stale entries are never used.
     Uses model submodules directly to stay compatible across all transformers versions.
     """
-    import numpy as np
+    import numpy
     import torch
     from PIL import Image
 
@@ -668,7 +1180,7 @@ def _build_clip_image_embedding(model, processor, path: Path, cache_dir: Path) -
 
     if cache_file.exists():
         try:
-            return np.load(str(cache_file))
+            return numpy.load(str(cache_file))
         except Exception:
             cache_file.unlink(missing_ok=True)
 
@@ -676,7 +1188,7 @@ def _build_clip_image_embedding(model, processor, path: Path, cache_dir: Path) -
     if not raw_frames:
         return None
 
-    vecs: list[np.ndarray] = []
+    vecs: list = []
     for frame in raw_frames:
         try:
             pil_img = Image.fromarray(frame)
@@ -693,12 +1205,12 @@ def _build_clip_image_embedding(model, processor, path: Path, cache_dir: Path) -
         return None
 
     # Average embeddings across frames, then re-normalise.
-    mean_vec = np.mean(vecs, axis=0)
-    norm = float(np.linalg.norm(mean_vec))
+    mean_vec = numpy.mean(vecs, axis=0)
+    norm = float(numpy.linalg.norm(mean_vec))
     if norm > 1e-6:
         mean_vec = mean_vec / norm
 
-    np.save(str(cache_file), mean_vec)
+    numpy.save(str(cache_file), mean_vec)
     return mean_vec
 
 
@@ -708,7 +1220,7 @@ def _precompute_clip_embeddings(
     clip_paths: list[Path],
     cache_dir: Path,
     log: callable | None,
-) -> "list[np.ndarray | None]":
+) -> list:
     """Encode all clip images once before the matching loop — much faster than per-scene."""
     embeddings: list = []
     cached = missed = 0
@@ -724,12 +1236,12 @@ def _precompute_clip_embeddings(
     return embeddings
 
 
-def _clip_text_embedding(model, processor, text: str) -> "np.ndarray | None":
+def _clip_text_embedding(model, processor, text: str):
     """
     Encode a scene query as a CLIP text embedding.
     Uses model submodules directly to stay compatible across all transformers versions.
     """
-    import numpy as np
+    import numpy
     import torch
     try:
         tokens = processor(
@@ -752,14 +1264,14 @@ def _clip_text_embedding(model, processor, text: str) -> "np.ndarray | None":
 
 
 def _clip_scores_from_embeddings(
-    text_vec: "np.ndarray",
-    clip_embeddings: "list[np.ndarray | None]",
+    text_vec,
+    clip_embeddings: list,
 ) -> list[float]:
     """Dot-product text vec against pre-computed clip vecs. Returns raw cosine similarities."""
-    import numpy as np
+    import numpy
     scores: list[float] = []
     for img_vec in clip_embeddings:
-        scores.append(float(np.dot(text_vec, img_vec)) if img_vec is not None else 0.0)
+        scores.append(float(numpy.dot(text_vec, img_vec)) if img_vec is not None else 0.0)
     return scores
 
 
@@ -812,10 +1324,14 @@ def _plan_focus_tokens(plan: list[PlannedSegment]) -> set[str]:
     for seg in plan[:80]:
         text = (seg.text or "").strip()
         query = (seg.visual_query or "").strip()
+        anchors = _normalized_anchor_terms(getattr(seg, "anchor_terms", None))
         for word in suggest_scene_keywords(text, max_keywords=6):
             tokens.add(_singularize_token(word))
         for word in suggest_scene_keywords(query, max_keywords=6):
             tokens.add(_singularize_token(word))
+        for anchor in anchors:
+            for part in re.findall(r"[a-zA-Z']+", anchor):
+                tokens.add(_singularize_token(part))
         for subject in _extract_scene_subject_terms(text, query):
             for part in subject.split():
                 tokens.add(_singularize_token(part))
@@ -850,12 +1366,32 @@ def _prune_candidate_pool(
             overlap = len(singular_tokens.intersection(focus_tokens))
             subject_hits = len(singular_tokens.intersection(HIGH_VALUE_SUBJECT_TERMS))
             source_bonus = 0.08 if clip_sources[idx] == "stock" else 0.0
-            score = overlap * 1.0 + subject_hits * 0.45 + source_bonus
+            blacklist_penalty = _blocked_visual_penalty(clip_toks, clip_descriptions[idx])
+            score = overlap * 1.0 + subject_hits * 0.45 + source_bonus + blacklist_penalty
             scored.append((score, idx))
 
-        # Global top-k only: no hard source quotas.
-        all_ranked = [idx for _s, idx in sorted(scored, key=lambda x: x[0], reverse=True)]
-        keep = set(all_ranked[:max_candidates])
+        # Keep a stock floor so alternatives are not drowned out by large local pools.
+        ranked = sorted(scored, key=lambda x: x[0], reverse=True)
+        all_ranked = [idx for _s, idx in ranked]
+        stock_ranked = [idx for _s, idx in ranked if clip_sources[idx] == "stock"]
+        local_ranked = [idx for _s, idx in ranked if clip_sources[idx] != "stock"]
+
+        desired_stock_floor = max(8, min(32, max_candidates // 2))
+        stock_quota = min(len(stock_ranked), desired_stock_floor)
+        local_quota = max(0, max_candidates - stock_quota)
+
+        selected_ordered = stock_ranked[:stock_quota] + local_ranked[:local_quota]
+        if len(selected_ordered) < max_candidates:
+            selected_set = set(selected_ordered)
+            for idx in all_ranked:
+                if idx in selected_set:
+                    continue
+                selected_ordered.append(idx)
+                selected_set.add(idx)
+                if len(selected_ordered) >= max_candidates:
+                    break
+
+        keep = set(selected_ordered[:max_candidates])
 
     selected_paths: list[Path] = []
     selected_desc: list[str] = []
@@ -878,6 +1414,64 @@ def _prune_candidate_pool(
             f"(local={local_kept}, stock={stock_kept})"
         )
     return selected_paths, selected_desc, selected_tokens, selected_sources
+
+
+def _enforce_shortlist_source_coverage(
+    shortlist_indices: list[int],
+    *,
+    shortlist_size: int,
+    fast_scores: list[float],
+    clip_sources: list[str],
+    preferred_sources: list[str] | None,
+) -> list[int]:
+    if not shortlist_indices:
+        return shortlist_indices
+
+    available_sources = set(clip_sources)
+    normalized_pref = {str(item).strip().lower() for item in (preferred_sources or []) if str(item).strip()}
+
+    wants_stock = bool(normalized_pref.intersection({"pexels", "pixabay", "openverse", "youtube-cc", "ai-qwen", "stock"}))
+    wants_local = "local" in normalized_pref
+
+    if wants_stock and not wants_local:
+        desired_sources = {"stock"}
+    elif wants_local and not wants_stock:
+        desired_sources = {"local"}
+    else:
+        # Mixed/default scenes should keep both pools represented when available.
+        desired_sources = {"local", "stock"}
+
+    desired_sources = {src for src in desired_sources if src in available_sources}
+    if not desired_sources:
+        return shortlist_indices
+
+    selected = list(shortlist_indices)
+    selected_set = set(selected)
+    selected_sources = {clip_sources[idx] for idx in selected_set if 0 <= idx < len(clip_sources)}
+
+    for source in desired_sources:
+        if source in selected_sources:
+            continue
+
+        source_candidates = [idx for idx, src in enumerate(clip_sources) if src == source]
+        if not source_candidates:
+            continue
+        best_source_idx = max(source_candidates, key=lambda idx: fast_scores[idx])
+
+        if best_source_idx in selected_set:
+            continue
+
+        if len(selected) < shortlist_size:
+            selected.append(best_source_idx)
+        else:
+            worst_pos = min(range(len(selected)), key=lambda pos: fast_scores[selected[pos]])
+            selected[worst_pos] = best_source_idx
+
+        selected_set = set(selected)
+        selected_sources = {clip_sources[idx] for idx in selected_set if 0 <= idx < len(clip_sources)}
+
+    deduped = sorted(set(selected), key=lambda idx: fast_scores[idx], reverse=True)
+    return deduped[:shortlist_size]
 
 
 def _select_best_index(
@@ -976,6 +1570,89 @@ def list_video_clips(clips_folder: Path | None) -> list[Path]:
     return clips
 
 
+def _probe_clip_duration_seconds(path: Path) -> float | None:
+    try:
+        import cv2
+
+        cap = cv2.VideoCapture(str(path))
+        if not cap.isOpened():
+            return None
+        frames = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        cap.release()
+        if frames > 0.0 and fps > 1e-6:
+            return frames / fps
+    except Exception:
+        pass
+
+    try:
+        try:
+            from moviepy import VideoFileClip
+        except Exception:
+            from moviepy.editor import VideoFileClip
+        ffmpeg_params = _decode_ffmpeg_params()
+        try:
+            clip_ctx = VideoFileClip(str(path), audio=False, ffmpeg_params=ffmpeg_params)
+        except TypeError:
+            clip_ctx = VideoFileClip(str(path), audio=False)
+        with clip_ctx as clip:
+            duration = float(clip.duration or 0.0)
+            return duration if duration > 0.0 else None
+    except Exception:
+        return None
+
+
+def _planned_source_window(
+    *,
+    clip_path: Path,
+    scene_idx: int,
+    segment_duration: float,
+    use_count: int,
+    duration_cache: dict[Path, float | None],
+    window_history: dict[Path, list[tuple[float, float]]],
+) -> tuple[float | None, float | None]:
+    if clip_path.suffix.lower() in IMAGE_EXTENSIONS:
+        return None, None
+
+    if clip_path not in duration_cache:
+        duration_cache[clip_path] = _probe_clip_duration_seconds(clip_path)
+    clip_duration = duration_cache.get(clip_path)
+    if clip_duration is None or clip_duration <= 0.45:
+        return None, None
+
+    needed = max(0.35, float(segment_duration))
+    window = min(max(needed * 1.15, 0.95), max(1.10, clip_duration * 0.45))
+    if clip_duration <= window + 0.08:
+        return 0.0, min(clip_duration, max(0.20, needed))
+
+    usable = max(0.0, clip_duration - window)
+    history = window_history.setdefault(clip_path, [])
+
+    # Choose a start that stays far from previously used windows of the same clip.
+    # This reduces visual pulsing when the same source is reused later.
+    if usable <= 1e-6:
+        source_start = 0.0
+    else:
+        candidate_positions = [usable * (i / 8.0) for i in range(9)]
+        seed_key = f"{clip_path.as_posix()}|scene={scene_idx}|use={use_count}|dur={segment_duration:.3f}"
+        seed_val = int(hashlib.sha1(seed_key.encode("utf-8")).hexdigest()[:8], 16)
+        seeded_bias = (seed_val / 0xFFFFFFFF) * usable
+        candidate_positions.append(seeded_bias)
+
+        def _nearest_distance(pos: float) -> float:
+            if not history:
+                return float("inf")
+            return min(abs(pos - prev_start) for prev_start, _prev_end in history)
+
+        source_start = max(candidate_positions, key=lambda pos: _nearest_distance(pos))
+
+    source_end = min(clip_duration, source_start + max(window, needed + 0.06))
+    history.append((float(max(0.0, source_start)), float(max(source_start + 0.10, source_end))))
+    if len(history) > 10:
+        del history[:-10]
+    return float(max(0.0, source_start)), float(max(source_start + 0.10, source_end))
+
+
 def _build_visual_plan(plan: list[PlannedSegment]) -> tuple[list[PlannedSegment], list[int]]:
     """Return (visual_plan, plan_indices) where plan_indices[j] is the plan index for visual_plan[j]."""
     if not plan:
@@ -983,10 +1660,23 @@ def _build_visual_plan(plan: list[PlannedSegment]) -> tuple[list[PlannedSegment]
 
     visual: list[PlannedSegment] = []
     plan_indices: list[int] = []
+
+    def _list_flash_segments(seg: PlannedSegment) -> list[PlannedSegment]:
+        # Temporarily disabled: listed words should not force extra rapid scene cuts.
+        _ = seg
+        return []
+
     for plan_idx, seg in enumerate(plan):
         seg_start = float(seg.start)
         seg_end = float(seg.end)
         seg_dur = max(0.45, seg_end - seg_start)
+
+        flashes = _list_flash_segments(seg)
+        if flashes:
+            for fseg in flashes:
+                visual.append(fseg)
+                plan_indices.append(plan_idx)
+            continue
 
         # Keep scene changes frequent and transcript-aligned.
         if seg_dur <= 1.9:
@@ -1006,6 +1696,8 @@ def _build_visual_plan(plan: list[PlannedSegment]) -> tuple[list[PlannedSegment]
                     pacing=seg.pacing,
                     transition_type=seg.transition_type,
                     clip_length_seconds=max(0.9, min(float(seg.clip_length_seconds), 1.9)),
+                    preferred_sources=seg.preferred_sources,
+                    anchor_terms=seg.anchor_terms,
                 )
             )
             plan_indices.append(plan_idx)
@@ -1033,6 +1725,8 @@ def _build_visual_plan(plan: list[PlannedSegment]) -> tuple[list[PlannedSegment]
                     pacing=seg.pacing,
                     transition_type=seg.transition_type,
                     clip_length_seconds=max(0.9, min(float(seg.clip_length_seconds), 1.6)),
+                    preferred_sources=seg.preferred_sources,
+                    anchor_terms=seg.anchor_terms,
                 )
             )
             plan_indices.append(plan_idx)
@@ -1047,18 +1741,88 @@ def assign_clips(
     scene_shortlist: int = 28,
     avoid_clip_repetition: bool = True,
     clip_repeat_cooldown: int = 8,
+    strict_no_repeat_within_scenes: int = 0,
+    strict_relevance_guard: bool = False,
+    min_scene_relevance_score: float = 0.24,
 ) -> list[TimelineClip]:
     if not plan or not clip_paths:
+        return []
+
+    filtered_clip_paths = [
+        path
+        for path in clip_paths
+        if path.name.strip().lower() not in BLOCKED_CLIP_FILENAMES
+    ]
+    if log and len(filtered_clip_paths) != len(clip_paths):
+        removed = len(clip_paths) - len(filtered_clip_paths)
+        log(f"Clip filter: blocked {removed} disallowed clip file(s) by name.")
+    clip_paths = filtered_clip_paths
+    if not clip_paths:
+        return []
+
+    clip_descriptions = [_clip_description(path) for path in clip_paths]
+    clip_tokens_list = [_tokenize(desc) for desc in clip_descriptions]
+    keep_indices = [
+        idx
+        for idx, (clip_toks, clip_desc) in enumerate(zip(clip_tokens_list, clip_descriptions))
+        if not _contains_women_subject(clip_toks, clip_desc)
+    ]
+    if len(keep_indices) != len(clip_paths):
+        removed = len(clip_paths) - len(keep_indices)
+        if log:
+            log(f"Clip filter: blocked {removed} women-related clip(s) by metadata/text.")
+        clip_paths = [clip_paths[idx] for idx in keep_indices]
+        clip_descriptions = [clip_descriptions[idx] for idx in keep_indices]
+        clip_tokens_list = [clip_tokens_list[idx] for idx in keep_indices]
+
+    keep_indices = [
+        idx
+        for idx, (clip_toks, clip_desc) in enumerate(zip(clip_tokens_list, clip_descriptions))
+        if not _contains_talking_human_subject(clip_toks, clip_desc)
+    ]
+    if len(keep_indices) != len(clip_paths):
+        removed = len(clip_paths) - len(keep_indices)
+        if log:
+            log(f"Clip filter: blocked {removed} talking-human clip(s) by metadata/text.")
+        clip_paths = [clip_paths[idx] for idx in keep_indices]
+        clip_descriptions = [clip_descriptions[idx] for idx in keep_indices]
+        clip_tokens_list = [clip_tokens_list[idx] for idx in keep_indices]
+
+    keep_indices = [
+        idx
+        for idx, (clip_toks, clip_desc) in enumerate(zip(clip_tokens_list, clip_descriptions))
+        if not _contains_face_or_person_subject(clip_toks, clip_desc)
+    ]
+    if len(keep_indices) != len(clip_paths):
+        removed = len(clip_paths) - len(keep_indices)
+        if log:
+            log(f"Clip filter: blocked {removed} face/person clip(s) by metadata/text.")
+        clip_paths = [clip_paths[idx] for idx in keep_indices]
+        clip_descriptions = [clip_descriptions[idx] for idx in keep_indices]
+        clip_tokens_list = [clip_tokens_list[idx] for idx in keep_indices]
+
+    keep_indices = [
+        idx
+        for idx, (clip_toks, clip_desc) in enumerate(zip(clip_tokens_list, clip_descriptions))
+        if not _contains_vulgar_subject(clip_toks, clip_desc)
+    ]
+    if len(keep_indices) != len(clip_paths):
+        removed = len(clip_paths) - len(keep_indices)
+        if log:
+            log(f"Clip filter: blocked {removed} vulgar/sexualized clip(s) by metadata/text.")
+        clip_paths = [clip_paths[idx] for idx in keep_indices]
+        clip_descriptions = [clip_descriptions[idx] for idx in keep_indices]
+        clip_tokens_list = [clip_tokens_list[idx] for idx in keep_indices]
+    if not clip_paths:
         return []
 
     visual_plan, plan_indices = _build_visual_plan(plan)
     if not visual_plan:
         return []
 
-    clip_descriptions = [_clip_description(path) for path in clip_paths]
-    # Pre-compute all clip tokens once to avoid redundant tokenization
-    clip_tokens_list = [_tokenize(desc) for desc in clip_descriptions]
+    # Pre-compute all clip singular tokens once to avoid redundant tokenization
     clip_singular_tokens_list = [{_singularize_token(tok) for tok in toks} for toks in clip_tokens_list]
+    clip_source_hints = [_clip_source_hint(path) for path in clip_paths]
 
     nliy_allowed_indices = _nlily_allowed_indices(clip_paths)
     if log and nliy_allowed_indices:
@@ -1076,12 +1840,16 @@ def assign_clips(
         log=log,
     )
     clip_singular_tokens_list = [{_singularize_token(tok) for tok in toks} for toks in clip_tokens_list]
+    clip_source_hints = [_clip_source_hint(path) for path in clip_paths]
 
     # Resolve cache dir relative to the selected clip pool.
     clip_cache_dir = clip_paths[0].parent / "_clip_cache"
 
     local_indices = {idx for idx, source in enumerate(clip_sources) if source == "local"}
     stock_indices = {idx for idx, source in enumerate(clip_sources) if source == "stock"}
+    ai_qwen_indices = {idx for idx, hint in enumerate(clip_source_hints) if hint == "ai-qwen"}
+
+    strict_relevance_floor = max(-0.2, min(0.85, float(min_scene_relevance_score)))
 
     # Tier 1: CLIP visual matching with lazy per-scene embedding (runtime-friendly).
     clip_model, clip_processor = _load_clip_backend(log)
@@ -1105,39 +1873,82 @@ def assign_clips(
                 f"(k={max(8, min(int(scene_shortlist), len(clip_paths)))})"
             )
         if avoid_clip_repetition:
-            log(f"Clip repetition guard: enabled (cooldown={max(2, int(clip_repeat_cooldown))})")
+            strict_window = max(0, int(strict_no_repeat_within_scenes))
+            log(
+                "Clip repetition guard: enabled "
+                f"(cooldown={max(2, int(clip_repeat_cooldown))}, strict_window={strict_window})"
+            )
 
     timeline: list[TimelineClip] = []
     usage_count = [0 for _ in clip_paths]
     recent_indices: list[int] = []
+    duration_cache: dict[Path, float | None] = {}
+    source_window_history: dict[Path, list[tuple[float, float]]] = {}
     cursor = 0.0
+    dynamic_max_uses = MAX_USES_PER_CLIP
+    ollama_rerank_budget = max(0, min(OLLAMA_RERANK_MAX_SCENES, len(visual_plan) // 2))
+    strict_window = max(0, int(strict_no_repeat_within_scenes))
 
     for scene_idx, (segment, pidx) in enumerate(zip(visual_plan, plan_indices), start=1):
-        import numpy as np
+        import numpy
 
         scene_text = (segment.text or "").strip() or "voiceover"
         scene_query = (segment.visual_query or "").strip() or _scene_query(scene_text)
+        scene_anchor_terms = _normalized_anchor_terms(getattr(segment, "anchor_terms", None))
         
         # Cache keywords for this scene (used in logging and scoring)
         scene_keywords = suggest_scene_keywords(scene_text)
         scene_query_tokens = _tokenize(scene_query)
-        scene_subject_terms = _extract_scene_subject_terms(scene_text, scene_query)
+        scene_subject_terms = _extract_scene_subject_terms(scene_text, scene_query, scene_anchor_terms)
         enforce_nliy = NLIY_PHRASE in scene_text.lower() or NLIY_PHRASE in scene_query.lower()
+        preferred_sources = [str(item).strip().lower() for item in (segment.preferred_sources or []) if str(item).strip()]
+
+        # Penalize overused visual motifs from the recent window (e.g., repeated eyes/faces/colors).
+        recent_term_counts: dict[str, int] = {}
+        for ridx in recent_indices[-8:]:
+            for tok in clip_tokens_list[ridx]:
+                if tok in OVERUSED_VISUAL_TERMS:
+                    recent_term_counts[tok] = recent_term_counts.get(tok, 0) + 1
+        overused_terms = {tok for tok, count in recent_term_counts.items() if count >= 2}
+
+        def _content_repeat_penalty(clip_tokens: set[str]) -> float:
+            if not overused_terms:
+                return 0.0
+            overlap = len(clip_tokens.intersection(overused_terms))
+            if overlap <= 0:
+                return 0.0
+            return -min(0.36, 0.18 * overlap)
 
         movement_terms = {"running", "walking", "flying", "waves", "action", "dynamic", "motion", "drone", "timelapse", "closeup", "close-up"}
 
         # Fast metadata pass first: shortlist the most plausible candidates.
         fast_scores = []
-        for clip_toks, clip_singular_toks in zip(clip_tokens_list, clip_singular_tokens_list):
+        fast_subject_scores = [0.0] * len(clip_paths)
+        fast_anchor_scores = [0.0] * len(clip_paths)
+        for idx, (clip_toks, clip_singular_toks) in enumerate(zip(clip_tokens_list, clip_singular_tokens_list)):
             movement_score = min(0.35, len(clip_toks.intersection(movement_terms)) * 0.08)
             kw_score = _keyword_relevance_score_fast(scene_keywords, clip_toks)
             theme_score = _theme_alignment_score_fast(scene_query_tokens, clip_toks)
             subject_score = _subject_alignment_score(scene_subject_terms, clip_singular_toks)
+            anchor_score = _anchor_alignment_score(scene_anchor_terms, clip_toks, clip_descriptions[idx])
+            fast_subject_scores[idx] = subject_score
+            fast_anchor_scores[idx] = anchor_score
+            science_score = _science_alignment_score_fast(scene_query_tokens, clip_toks)
+            talk_penalty = _talking_head_penalty(scene_query_tokens, clip_toks, clip_descriptions[idx])
+            source_bonus = _source_alignment_bonus(preferred_sources, clip_source_hints[idx])
+            repeat_penalty = _content_repeat_penalty(clip_toks)
+            blocked_penalty = _blocked_visual_penalty(clip_toks, clip_descriptions[idx])
             fast_scores.append(
                 movement_score * 0.35
                 + kw_score * 0.75
                 + theme_score * 0.35
                 + subject_score * 0.85
+                + anchor_score * 1.10
+                + science_score * 0.80
+                + talk_penalty
+                + source_bonus
+                + repeat_penalty
+                + blocked_penalty
             )
 
         shortlist_size = max(8, min(int(scene_shortlist), len(clip_paths)))
@@ -1146,7 +1957,41 @@ def assign_clips(
             key=lambda idx: fast_scores[idx],
             reverse=True,
         )[:shortlist_size]
+        shortlist_indices = _enforce_shortlist_source_coverage(
+            shortlist_indices,
+            shortlist_size=shortlist_size,
+            fast_scores=fast_scores,
+            clip_sources=clip_sources,
+            preferred_sources=preferred_sources,
+        )
         shortlist_set = set(shortlist_indices)
+
+        if ollama_rerank_budget > 0 and shortlist_indices:
+            ai_candidates = shortlist_indices[: max(1, min(OLLAMA_RERANK_MAX_CANDIDATES, len(shortlist_indices)))]
+            ai_descriptions = [clip_descriptions[idx] for idx in ai_candidates]
+            ai_order = _ollama_rerank_shortlist(scene_text, scene_query, ai_descriptions, log=log)
+            if ai_order:
+                ai_boost_map = {
+                    ai_candidates[local_idx]: max(0.0, 0.18 - rank * 0.02)
+                    for rank, local_idx in enumerate(ai_order)
+                    if 0 <= local_idx < len(ai_candidates)
+                }
+                for candidate_idx, bonus in ai_boost_map.items():
+                    fast_scores[candidate_idx] += bonus
+                shortlist_indices = sorted(
+                    range(len(fast_scores)),
+                    key=lambda idx: fast_scores[idx],
+                    reverse=True,
+                )[:shortlist_size]
+                shortlist_indices = _enforce_shortlist_source_coverage(
+                    shortlist_indices,
+                    shortlist_size=shortlist_size,
+                    fast_scores=fast_scores,
+                    clip_sources=clip_sources,
+                    preferred_sources=preferred_sources,
+                )
+                shortlist_set = set(shortlist_indices)
+                ollama_rerank_budget -= 1
 
         if clip_model is not None:
             text_vec = _clip_text_embedding(clip_model, clip_processor, scene_query)
@@ -1163,7 +2008,7 @@ def assign_clips(
                             clip_cache_dir,
                         )
                         clip_embeddings[idx] = vec
-                    raw_scores[idx] = float(np.dot(text_vec, vec)) if vec is not None else 0.0
+                    raw_scores[idx] = float(numpy.dot(text_vec, vec)) if vec is not None else 0.0
 
                 if raw_scores:
                     min_s = min(raw_scores.values())
@@ -1177,35 +2022,47 @@ def assign_clips(
         else:
             base_scores = [_lexical_similarity(scene_query, desc) for desc in clip_descriptions]
 
-        # Blend normalised visual score with improved metadata signals.
-        # Pre-compute scoring components for each clip efficiently.
-        scores = []
-        for idx, (base, clip_toks, clip_singular_toks, fast_score) in enumerate(
-            zip(base_scores, clip_tokens_list, clip_singular_tokens_list, fast_scores)
-        ):
-            # Movement score: intersection with movement terms
+        # Blend normalised visual score with metadata signals.
+        # Fast path: when CLIP is active, score only shortlist entries.
+        scores = [float("-inf")] * len(clip_paths)
+        score_indices = shortlist_indices if clip_model is not None else list(range(len(clip_paths)))
+        for idx in score_indices:
+            base = base_scores[idx]
+            clip_toks = clip_tokens_list[idx]
+            clip_singular_toks = clip_singular_tokens_list[idx]
+            fast_score = fast_scores[idx]
+
             movement_score = min(0.35, len(clip_toks.intersection(movement_terms)) * 0.08)
-            
-            # Keyword relevance using pre-computed query keywords
             kw_score = _keyword_relevance_score_fast(scene_keywords, clip_toks)
-            
-            # Theme alignment
             theme_score = _theme_alignment_score_fast(scene_query_tokens, clip_toks)
             subject_score = _subject_alignment_score(scene_subject_terms, clip_singular_toks)
+            anchor_score = _anchor_alignment_score(scene_anchor_terms, clip_toks, clip_descriptions[idx])
+            science_score = _science_alignment_score_fast(scene_query_tokens, clip_toks)
             women_penalty = _women_presence_penalty(scene_query_tokens, clip_toks)
+            talk_penalty = _talking_head_penalty(scene_query_tokens, clip_toks, clip_descriptions[idx])
+            source_bonus = _source_alignment_bonus(preferred_sources, clip_source_hints[idx])
+            repeat_penalty = _content_repeat_penalty(clip_toks)
+            blocked_penalty = _blocked_visual_penalty(clip_toks, clip_descriptions[idx])
 
-            if clip_model is not None and idx not in shortlist_set:
-                scores.append(float("-inf"))
-                continue
+            hard_anchor_miss_penalty = 0.0
+            if scene_anchor_terms and anchor_score <= -1.0:
+                hard_anchor_miss_penalty = -0.70
 
-            scores.append(
+            scores[idx] = (
                 base * 0.45
                 + movement_score * 0.30
                 + kw_score * 0.55
                 + theme_score * 0.35
-                + subject_score
-                + fast_score * 0.20
+                + subject_score * 1.08
+                + anchor_score * 1.15
+                + science_score
+                + fast_score * 0.12
                 + women_penalty
+                + talk_penalty
+                + source_bonus
+                + repeat_penalty
+                + blocked_penalty
+                + hard_anchor_miss_penalty
             )
 
         preferred_pool: str | None = None
@@ -1236,12 +2093,12 @@ def assign_clips(
                 return set(candidate_pool)
 
             # Hard cap to prevent excessive looping of the same clip.
-            capped = {idx for idx in candidate_pool if usage_count[idx] < MAX_USES_PER_CLIP}
+            capped = {idx for idx in candidate_pool if usage_count[idx] < dynamic_max_uses}
             if capped:
                 candidate_pool = capped
                 best_any = _pool_best(candidate_pool)
 
-            # During the opening scenes, force fresh clips when available.
+            # During the opening scenes, force fresh clips when available (stricter threshold).
             if scene_idx <= EARLY_UNIQUE_SCENES:
                 early_unused = {idx for idx in candidate_pool if usage_count[idx] == 0}
                 if early_unused:
@@ -1250,16 +2107,22 @@ def assign_clips(
             # Use unseen clips first. Only allow reuse once all candidates have been seen.
             unused = {idx for idx in candidate_pool if usage_count[idx] == 0}
             if unused:
-                best_unused = _pool_best(unused)
-                if best_any - best_unused <= 0.50:
-                    return unused
+                return unused
+
+            # Strict policy: block clips seen within the last N scenes when alternatives exist.
+            if strict_window > 0 and recent_indices:
+                strict_recent = set(recent_indices[-strict_window:])
+                strict_filtered = {idx for idx in candidate_pool if idx not in strict_recent}
+                if strict_filtered:
+                    return strict_filtered
 
             cooldown = max(2, int(clip_repeat_cooldown))
             recent_block = set(recent_indices[-cooldown:])
             cooled = {idx for idx in candidate_pool if idx not in recent_block}
             if cooled:
                 best_cooled = _pool_best(cooled)
-                if best_any - best_cooled <= 0.30:
+                # Stricter cooldown threshold: 0.15 instead of 0.30.
+                if best_any - best_cooled <= 0.15:
                     return cooled
 
             # If the pool is tiny and exhausted, allow fallback to keep pipeline moving.
@@ -1268,6 +2131,18 @@ def assign_clips(
         stock_allowed = _repeat_safe_pool(set(stock_allowed)) if stock_allowed else set()
         local_allowed = _repeat_safe_pool(set(local_allowed)) if local_allowed else set()
         global_allowed = _repeat_safe_pool(all_allowed)
+
+        # Keep source usage balanced when both pools are competitive.
+        if stock_allowed and local_allowed:
+            recent_window = recent_indices[-10:]
+            recent_stock = sum(1 for ridx in recent_window if ridx in stock_indices)
+            recent_local = sum(1 for ridx in recent_window if ridx in local_indices)
+            stock_head = _pool_best(stock_allowed)
+            local_head = _pool_best(local_allowed)
+            if recent_stock + 1 < recent_local and stock_head >= local_head - 0.18:
+                preferred_pool = "stock"
+            elif recent_local + 1 < recent_stock and local_head >= stock_head - 0.18:
+                preferred_pool = "local"
 
         if enforce_nliy and nliy_allowed_indices:
             forced = set(nliy_allowed_indices)
@@ -1307,6 +2182,49 @@ def assign_clips(
                 allowed_indices=global_allowed,
             )
 
+        # Freshness rescue for CLIP shortlist saturation:
+        # if strict-window is active and pick is too recent, expand selection to full pool using fast scores.
+        if avoid_clip_repetition and strict_window > 0 and recent_indices:
+            strict_recent = set(recent_indices[-strict_window:])
+            if chosen_idx in strict_recent:
+                global_non_recent = [
+                    idx for idx in range(len(clip_paths))
+                    if idx not in strict_recent
+                ]
+                if global_non_recent:
+                    alt_idx = max(global_non_recent, key=lambda idx: fast_scores[idx])
+                    if (fast_scores[chosen_idx] - fast_scores[alt_idx]) <= 0.28:
+                        chosen_idx = alt_idx
+
+        # Never hard-repeat the exact same clip back-to-back (strict: no quality escape hatch).
+        if recent_indices:
+            last_idx = recent_indices[-1]
+            if chosen_idx == last_idx:
+                alternates = [idx for idx in global_allowed if idx != last_idx and scores[idx] != float("-inf")]
+                if alternates:
+                    alt_idx = max(alternates, key=lambda idx: scores[idx])
+                    # No escape hatch: always prefer alternative over exact back-to-back.
+                    chosen_idx = alt_idx
+
+        # Prevent 3-in-a-row (strict: no quality escape hatch).
+        if len(recent_indices) >= 2 and recent_indices[-1] == recent_indices[-2] == chosen_idx:
+            alternates = [idx for idx in global_allowed if idx != chosen_idx and scores[idx] != float("-inf")]
+            if alternates:
+                alt_idx = max(alternates, key=lambda idx: scores[idx])
+                # No escape hatch: always prevent 3-in-a-row for clip variety.
+                chosen_idx = alt_idx
+
+        # Prevent 2-in-a-row when same clip reappears after 1-2 scenes (soft streak control).
+        if len(recent_indices) >= 1:
+            last_two = recent_indices[-2:] if len(recent_indices) >= 2 else [recent_indices[-1]]
+            if chosen_idx in last_two:
+                alternates = [idx for idx in global_allowed if idx != chosen_idx and scores[idx] != float("-inf")]
+                if alternates:
+                    alt_idx = max(alternates, key=lambda idx: scores[idx])
+                    # Allow reuse only if alternative is slightly weaker (<=0.20 gap for soft enforcement).
+                    if (scores[chosen_idx] - scores[alt_idx]) <= 0.20:
+                        chosen_idx = alt_idx
+
         # Quality override: avoid extremely weak semantic picks caused by repetition rules.
         if avoid_clip_repetition and global_allowed:
             finite_allowed = [idx for idx in global_allowed if scores[idx] != float("-inf")]
@@ -1315,9 +2233,154 @@ def assign_clips(
                 if scores[chosen_idx] < 0.10 and (scores[best_idx] - scores[chosen_idx]) >= 0.55:
                     chosen_idx = best_idx
 
+            # Hard rescue: if repetition rules collapse quality, allow best-scoring shortlist/global clip.
+            finite_all = [idx for idx, score in enumerate(scores) if score != float("-inf")]
+            if finite_all:
+                abs_best_idx = max(finite_all, key=lambda idx: scores[idx])
+                quality_drop = scores[abs_best_idx] - scores[chosen_idx]
+                if scores[chosen_idx] < -0.20 and quality_drop >= 0.95:
+                    # Prefer a non-immediate-repeat rescue when available and close in quality.
+                    alt_non_repeat = [
+                        idx for idx in finite_all
+                        if (not recent_indices or idx != recent_indices[-1])
+                    ]
+                    if alt_non_repeat:
+                        alt_idx = max(alt_non_repeat, key=lambda idx: scores[idx])
+                        if (scores[abs_best_idx] - scores[alt_idx]) <= 0.25:
+                            chosen_idx = alt_idx
+                        else:
+                            chosen_idx = abs_best_idx
+                    else:
+                        chosen_idx = abs_best_idx
+
+        # Relevance rescue: if selected clip poorly matches subjects/anchors, prefer a semantically aligned alternative.
+        if global_allowed:
+            relevance_candidates = [
+                idx
+                for idx in global_allowed
+                if scores[idx] != float("-inf")
+                and (fast_subject_scores[idx] >= 0.22 or fast_anchor_scores[idx] >= 0.18)
+            ]
+            if relevance_candidates:
+                best_relevant_idx = max(relevance_candidates, key=lambda idx: scores[idx])
+                chosen_weak = (scores[chosen_idx] < 0.18) or (
+                    scene_anchor_terms and fast_anchor_scores[chosen_idx] < 0.05
+                )
+                if chosen_weak and scores[best_relevant_idx] >= scores[chosen_idx] - 0.12:
+                    chosen_idx = best_relevant_idx
+
+        # FINAL ENFORCEMENT: Verify chosen clip does not violate strict no-repeat rules.
+        # Even after quality override, enforce: no back-to-back, no 3-in-a-row, no within-2-scenes.
+        if avoid_clip_repetition and (recent_indices or len(recent_indices) >= 2):
+            # Check back-to-back
+            if recent_indices and chosen_idx == recent_indices[-1]:
+                alternates = [idx for idx in global_allowed if idx != chosen_idx and scores[idx] != float("-inf")]
+                if alternates:
+                    chosen_idx = max(alternates, key=lambda idx: scores[idx])
+            
+            # Check 3-in-a-row after potential back-to-back swap
+            if len(recent_indices) >= 2 and recent_indices[-1] == recent_indices[-2] == chosen_idx:
+                alternates = [idx for idx in global_allowed if idx != chosen_idx and scores[idx] != float("-inf")]
+                if alternates:
+                    chosen_idx = max(alternates, key=lambda idx: scores[idx])
+            
+            # Check within-2-scenes
+            if len(recent_indices) >= 1:
+                last_two = recent_indices[-2:] if len(recent_indices) >= 2 else [recent_indices[-1]]
+                if chosen_idx in last_two:
+                    alternates = [idx for idx in global_allowed if idx != chosen_idx and scores[idx] != float("-inf")]
+                    if alternates:
+                        chosen_idx = max(alternates, key=lambda idx: scores[idx])
+
+            # Enforce strict window as a hard block when alternatives exist.
+            if strict_window > 0 and recent_indices:
+                strict_recent = set(recent_indices[-strict_window:])
+                if chosen_idx in strict_recent:
+                    alternates = [
+                        idx
+                        for idx in global_allowed
+                        if idx not in strict_recent and scores[idx] != float("-inf")
+                    ]
+                    if alternates:
+                        chosen_idx = max(alternates, key=lambda idx: scores[idx])
+
+            # Prefer clips not used yet unless the pool is fully exhausted.
+            if usage_count[chosen_idx] > 0:
+                fresh_alternates = [
+                    idx
+                    for idx in global_allowed
+                    if usage_count[idx] == 0 and scores[idx] != float("-inf")
+                ]
+                if fresh_alternates:
+                    chosen_idx = max(fresh_alternates, key=lambda idx: scores[idx])
+
+        # Strict relevance guard: when scene confidence is low across pools, prefer AI-generated fallback clip.
+        if strict_relevance_guard and global_allowed:
+            finite_global = [idx for idx in global_allowed if scores[idx] != float("-inf")]
+            finite_local = [idx for idx in local_allowed if scores[idx] != float("-inf")]
+            finite_stock = [idx for idx in stock_allowed if scores[idx] != float("-inf")]
+            best_global_scene = max((scores[idx] for idx in finite_global), default=float("-inf"))
+
+            best_local_scene = max((scores[idx] for idx in finite_local), default=float("-inf"))
+            best_stock_scene = max((scores[idx] for idx in finite_stock), default=float("-inf"))
+            both_weak = False
+            if best_local_scene != float("-inf") and best_stock_scene != float("-inf"):
+                both_weak = (
+                    best_local_scene < strict_relevance_floor
+                    and best_stock_scene < strict_relevance_floor
+                )
+            elif best_global_scene != float("-inf"):
+                both_weak = best_global_scene < strict_relevance_floor
+
+            if both_weak:
+                ai_candidates = [
+                    idx
+                    for idx in finite_global
+                    if idx in ai_qwen_indices
+                ]
+                if ai_candidates:
+                    best_ai = max(ai_candidates, key=lambda idx: scores[idx])
+                    if (
+                        best_ai != chosen_idx
+                        and scores[best_ai] >= scores[chosen_idx] - 0.25
+                    ):
+                        if log:
+                            log(
+                                f"Scene {scene_idx}: strict relevance guard switched to ai-qwen fallback "
+                                f"(threshold={strict_relevance_floor:.2f}, local={best_local_scene:.3f}, stock={best_stock_scene:.3f})"
+                            )
+                        chosen_idx = best_ai
+
+        # Keep image usage balanced so the video does not feel like static-card bursts.
+        if avoid_clip_repetition and clip_paths[chosen_idx].suffix.lower() in IMAGE_EXTENSIONS:
+            image_streak = 0
+            for prev_idx in reversed(recent_indices):
+                if clip_paths[prev_idx].suffix.lower() in IMAGE_EXTENSIONS:
+                    image_streak += 1
+                else:
+                    break
+            if image_streak >= 1:
+                non_image_alts = [
+                    idx
+                    for idx in global_allowed
+                    if clip_paths[idx].suffix.lower() not in IMAGE_EXTENSIONS and scores[idx] != float("-inf")
+                ]
+                if non_image_alts:
+                    alt_idx = max(non_image_alts, key=lambda idx: scores[idx])
+                    if (scores[chosen_idx] - scores[alt_idx]) <= 0.35:
+                        chosen_idx = alt_idx
+
         clip_path = clip_paths[chosen_idx]
         usage_count[chosen_idx] += 1
         recent_indices.append(chosen_idx)
+        source_start, source_end = _planned_source_window(
+            clip_path=clip_path,
+            scene_idx=scene_idx,
+            segment_duration=segment.duration,
+            use_count=usage_count[chosen_idx],
+            duration_cache=duration_cache,
+            window_history=source_window_history,
+        )
 
         if log:
             score_str = f"{scores[chosen_idx]:.3f}" if scores else "?"
@@ -1338,6 +2401,8 @@ def assign_clips(
                 source_path=clip_path,
                 timeline_start=cursor,
                 timeline_end=end,
+                source_start=source_start,
+                source_end=source_end,
                 transition_after=segment.transition_after,
                 transition_seconds=segment.transition_seconds,
                 transition_type=segment.transition_type,
@@ -1346,6 +2411,19 @@ def assign_clips(
             )
         )
         cursor = end
+
+    if log and timeline:
+        by_name: dict[str, int] = {}
+        for clip in timeline:
+            key = clip.source_path.name
+            by_name[key] = by_name.get(key, 0) + 1
+        repeated = sorted((name, count) for name, count in by_name.items() if count > 1)
+        if repeated:
+            sample = ", ".join(f"{name}x{count}" for name, count in repeated[:8])
+            log(f"Repeat audit: repeated clips={len(repeated)} | {sample}")
+        else:
+            log("Repeat audit: no repeated clips in final timeline.")
+
     return timeline
 
 
@@ -1372,8 +2450,63 @@ def find_low_confidence_segments(
 
     clip_descriptions = [_clip_description(path) for path in clip_paths]
     clip_tokens_list = [_tokenize(desc) for desc in clip_descriptions]
+    keep_indices = [
+        idx
+        for idx, (clip_toks, clip_desc) in enumerate(zip(clip_tokens_list, clip_descriptions))
+        if not _contains_women_subject(clip_toks, clip_desc)
+    ]
+    if len(keep_indices) != len(clip_paths):
+        removed = len(clip_paths) - len(keep_indices)
+        if log:
+            log(f"Clip filter: blocked {removed} women-related clip(s) by metadata/text.")
+        clip_paths = [clip_paths[idx] for idx in keep_indices]
+        clip_descriptions = [clip_descriptions[idx] for idx in keep_indices]
+        clip_tokens_list = [clip_tokens_list[idx] for idx in keep_indices]
+
+    keep_indices = [
+        idx
+        for idx, (clip_toks, clip_desc) in enumerate(zip(clip_tokens_list, clip_descriptions))
+        if not _contains_talking_human_subject(clip_toks, clip_desc)
+    ]
+    if len(keep_indices) != len(clip_paths):
+        removed = len(clip_paths) - len(keep_indices)
+        if log:
+            log(f"Clip filter: blocked {removed} talking-human clip(s) by metadata/text.")
+        clip_paths = [clip_paths[idx] for idx in keep_indices]
+        clip_descriptions = [clip_descriptions[idx] for idx in keep_indices]
+        clip_tokens_list = [clip_tokens_list[idx] for idx in keep_indices]
+
+    keep_indices = [
+        idx
+        for idx, (clip_toks, clip_desc) in enumerate(zip(clip_tokens_list, clip_descriptions))
+        if not _contains_face_or_person_subject(clip_toks, clip_desc)
+    ]
+    if len(keep_indices) != len(clip_paths):
+        removed = len(clip_paths) - len(keep_indices)
+        if log:
+            log(f"Clip filter: blocked {removed} face/person clip(s) by metadata/text.")
+        clip_paths = [clip_paths[idx] for idx in keep_indices]
+        clip_descriptions = [clip_descriptions[idx] for idx in keep_indices]
+        clip_tokens_list = [clip_tokens_list[idx] for idx in keep_indices]
+
+    keep_indices = [
+        idx
+        for idx, (clip_toks, clip_desc) in enumerate(zip(clip_tokens_list, clip_descriptions))
+        if not _contains_vulgar_subject(clip_toks, clip_desc)
+    ]
+    if len(keep_indices) != len(clip_paths):
+        removed = len(clip_paths) - len(keep_indices)
+        if log:
+            log(f"Clip filter: blocked {removed} vulgar/sexualized clip(s) by metadata/text.")
+        clip_paths = [clip_paths[idx] for idx in keep_indices]
+        clip_descriptions = [clip_descriptions[idx] for idx in keep_indices]
+        clip_tokens_list = [clip_tokens_list[idx] for idx in keep_indices]
+    if not clip_paths:
+        return list(plan[: max(1, int(max_segments))])
+
     clip_singular_tokens_list = [{_singularize_token(tok) for tok in toks} for toks in clip_tokens_list]
     clip_sources = ["stock" if "_stock_cache" in str(path) else "local" for path in clip_paths]
+    clip_source_hints = [_clip_source_hint(path) for path in clip_paths]
     clip_paths, clip_descriptions, clip_tokens_list, clip_sources = _prune_candidate_pool(
         plan=visual_plan,
         clip_paths=clip_paths,
@@ -1398,11 +2531,13 @@ def find_low_confidence_segments(
     for segment in visual_plan:
         scene_text = (segment.text or "").strip() or "voiceover"
         scene_query = (segment.visual_query or "").strip() or _scene_query(scene_text)
+        scene_anchor_terms = _normalized_anchor_terms(getattr(segment, "anchor_terms", None))
         
         # Cache for this scene
         scene_keywords = suggest_scene_keywords(scene_text)
         scene_query_tokens = _tokenize(scene_query)
-        scene_subject_terms = _extract_scene_subject_terms(scene_text, scene_query)
+        scene_subject_terms = _extract_scene_subject_terms(scene_text, scene_query, scene_anchor_terms)
+        preferred_sources = [str(item).strip().lower() for item in (segment.preferred_sources or []) if str(item).strip()]
 
         if embedder is not None:
             base_scores = _semantic_scores_with_clip_vectors(embedder, scene_query, semantic_clip_vecs)
@@ -1411,16 +2546,26 @@ def find_low_confidence_segments(
 
         shortlist_size = max(8, min(int(scene_shortlist), len(clip_paths)))
         fast_scores = []
-        for clip_toks, clip_singular_toks in zip(clip_tokens_list, clip_singular_tokens_list):
+        for idx, (clip_toks, clip_singular_toks) in enumerate(zip(clip_tokens_list, clip_singular_tokens_list)):
             movement_score = min(0.35, len(clip_toks.intersection(movement_terms)) * 0.08)
             kw_score = _keyword_relevance_score_fast(scene_keywords, clip_toks)
             theme_score = _theme_alignment_score_fast(scene_query_tokens, clip_toks)
             subject_score = _subject_alignment_score(scene_subject_terms, clip_singular_toks)
+            anchor_score = _anchor_alignment_score(scene_anchor_terms, clip_toks, clip_descriptions[idx])
+            science_score = _science_alignment_score_fast(scene_query_tokens, clip_toks)
+            talk_penalty = _talking_head_penalty(scene_query_tokens, clip_toks, clip_descriptions[idx])
+            source_bonus = _source_alignment_bonus(preferred_sources, clip_source_hints[idx])
+            blocked_penalty = _blocked_visual_penalty(clip_toks, clip_descriptions[idx])
             fast_scores.append(
                 movement_score * 0.35
                 + kw_score * 0.75
                 + theme_score * 0.35
                 + subject_score * 0.85
+                + anchor_score * 1.10
+                + science_score * 0.80
+                + talk_penalty
+                + source_bonus
+                + blocked_penalty
             )
 
         shortlist_indices = sorted(
@@ -1441,15 +2586,23 @@ def find_low_confidence_segments(
             kw_score = _keyword_relevance_score_fast(scene_keywords, clip_toks)
             theme_score = _theme_alignment_score_fast(scene_query_tokens, clip_toks)
             subject_score = _subject_alignment_score(scene_subject_terms, clip_singular_toks)
+            science_score = _science_alignment_score_fast(scene_query_tokens, clip_toks)
             women_penalty = _women_presence_penalty(scene_query_tokens, clip_toks)
+            talk_penalty = _talking_head_penalty(scene_query_tokens, clip_toks, clip_descriptions[idx])
+            source_bonus = _source_alignment_bonus(preferred_sources, clip_source_hints[idx])
+            blocked_penalty = _blocked_visual_penalty(clip_toks, clip_descriptions[idx])
             scores.append(
                 base * 0.4
                 + movement_score * 0.4
                 + kw_score * 0.4
                 + theme_score * 0.4
                 + subject_score
+                + science_score
                 + fast_score * 0.2
                 + women_penalty
+                + talk_penalty
+                + source_bonus
+                + blocked_penalty
             )
         best = max(scores) if scores else 0.0
         scores_seen.append(best)

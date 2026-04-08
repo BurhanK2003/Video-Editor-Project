@@ -50,6 +50,26 @@ def _load_manifest(path: Path | None) -> dict[str, dict[str, str]]:
     return mapping
 
 
+def _manifest_script_text(row: dict[str, str], manifest_path: Path | None) -> str:
+    inline_script = (row.get("script") or row.get("voiceover_script") or row.get("caption_script") or "").strip()
+    if inline_script:
+        return inline_script
+
+    script_file = (row.get("script_file") or row.get("script_path") or "").strip()
+    if not script_file:
+        return ""
+
+    candidate = Path(script_file)
+    if not candidate.is_absolute() and manifest_path is not None:
+        candidate = (manifest_path.parent / candidate).resolve()
+    if not candidate.exists() or not candidate.is_file():
+        return ""
+    try:
+        return candidate.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
 def run_batch_auto_edit(
     base_request: AutoEditRequest,
     voiceovers_folder: Path,
@@ -79,6 +99,7 @@ def run_batch_auto_edit(
         row = manifest.get(voiceover.stem.lower(), {})
         title = row.get("title") or voiceover.stem
         stock_keywords = row.get("keywords") or base_request.stock_keywords
+        script_text = _manifest_script_text(row, manifest_path)
 
         output_stem = _slugify(title)
         output_path = output_folder / f"{output_stem}.mp4"
@@ -99,7 +120,7 @@ def run_batch_auto_edit(
             transition_style=transition_style,
             caption_style=caption_style,
             hook_text_override=row.get("title") or base_request.hook_text_override,
-            script_text="",
+            script_text=script_text,
             script_voice="",
         )
 

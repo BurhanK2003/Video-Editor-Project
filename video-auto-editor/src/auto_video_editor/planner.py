@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from urllib.request import Request, urlopen
 
 from .matcher import suggest_scene_keywords
 from .models import PlannedSegment, TranscriptSegment, WordToken
+from .ollama_skills import wrap_ollama_prompt
 
 
 # ---------------------------------------------------------------------------
@@ -22,10 +24,14 @@ _SCENE_PLAN_CACHE_LOADED = False
 _STORY_CONTEXT_CACHE: dict[str, dict] = {}
 _STORY_CONTEXT_CACHE_FILE = Path(".llm_story_context_cache.json")
 _STORY_CONTEXT_CACHE_LOADED = False
+OLLAMA_TEXT_MODEL_SETTING = "OLLAMA_TEXT_MODEL"
+OLLAMA_TEXT_MODEL_CANDIDATES = ("qwen3:latest",)
+_OLLAMA_WORKING_TEXT_MODEL: str | None = None
 
 VALID_EMOTIONS = {"curiosity", "suspense", "excitement"}
 VALID_PACING = {"slow", "medium", "fast"}
 VALID_TRANSITIONS = {"jump_cut", "zoom_in", "whip", "fade"}
+VALID_SOURCE_PREFERENCES = {"local", "pexels", "pixabay", "openverse", "youtube-cc", "ai-qwen"}
 
 
 def _load_story_context_cache() -> None:
@@ -97,68 +103,102 @@ def _save_scene_plan_cache() -> None:
 
 def _call_ollama(prompt: str) -> str | None:
     """Call local Ollama (http://localhost:11434). Free, no API key, runs offline."""
-    payload = json.dumps({
-        "model": "llama3.2",
-        "prompt": prompt,
-        "stream": False,
-        "options": {"temperature": 0.4, "num_predict": 32},
-    }).encode()
-    try:
-        req = Request(
-            "http://localhost:11434/api/generate",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urlopen(req, timeout=8) as resp:
-            result = json.loads(resp.read().decode())
-            return (result.get("response") or "").strip()
-    except Exception:
-        return None
+    global _OLLAMA_WORKING_TEXT_MODEL
+    prompt = wrap_ollama_prompt(prompt, channel="scene")
+
+    configured_model = os.getenv(OLLAMA_TEXT_MODEL_SETTING, "").strip()
+    candidates: list[str] = []
+    for model_name in [_OLLAMA_WORKING_TEXT_MODEL, configured_model, *OLLAMA_TEXT_MODEL_CANDIDATES]:
+        token = str(model_name or "").strip()
+        if token and token not in candidates:
+            candidates.append(token)
+
+    for model_name in candidates:
+        payload = json.dumps(
+            {
+                "model": model_name,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"temperature": 0.4, "num_predict": 32},
+            }
+        ).encode()
+        try:
+            req = Request(
+                "http://localhost:11434/api/generate",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=8) as resp:
+                result = json.loads(resp.read().decode())
+            text = (result.get("response") or "").strip()
+            if text:
+                _OLLAMA_WORKING_TEXT_MODEL = model_name
+                return text
+        except Exception:
+            continue
+    return None
 
 
 def _call_ollama_json(prompt: str, *, timeout: int = 12, num_predict: int = 320) -> dict | None:
     """Call Ollama in strict JSON mode and parse a JSON object response."""
-    payload = json.dumps(
-        {
-            "model": "llama3.2",
-            "prompt": prompt,
-            "stream": False,
-            "format": "json",
-            "options": {"temperature": 0.25, "num_predict": int(max(64, num_predict))},
-        }
-    ).encode()
-    try:
-        req = Request(
-            "http://localhost:11434/api/generate",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urlopen(req, timeout=max(4, int(timeout))) as resp:
-            result = json.loads(resp.read().decode())
-            response_text = str(result.get("response") or "").strip()
-    except Exception:
-        return None
+    global _OLLAMA_WORKING_TEXT_MODEL
+    prompt = wrap_ollama_prompt(prompt, channel="json")
 
-    if not response_text:
-        return None
+    configured_model = os.getenv(OLLAMA_TEXT_MODEL_SETTING, "").strip()
+    candidates: list[str] = []
+    for model_name in [_OLLAMA_WORKING_TEXT_MODEL, configured_model, *OLLAMA_TEXT_MODEL_CANDIDATES]:
+        token = str(model_name or "").strip()
+        if token and token not in candidates:
+            candidates.append(token)
 
-    try:
-        parsed = json.loads(response_text)
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
-        pass
+    for model_name in candidates:
+        payload = json.dumps(
+            {
+                "model": model_name,
+                "prompt": prompt,
+                "stream": False,
+                "format": "json",
+                "options": {"temperature": 0.25, "num_predict": int(max(64, num_predict))},
+            }
+        ).encode()
+        try:
+            req = Request(
+                "http://localhost:11434/api/generate",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=max(4, int(timeout))) as resp:
+                result = json.loads(resp.read().decode())
+                response_text = str(result.get("response") or "").strip()
+        except Exception:
+            continue
 
-    # Defensive extraction if model leaks wrapper text around JSON.
-    match = re.search(r"\{[\s\S]*\}", response_text)
-    if not match:
-        return None
-    try:
-        parsed = json.loads(match.group(0))
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
-        return None
+        if not response_text:
+            continue
+
+        try:
+            parsed = json.loads(response_text)
+            if isinstance(parsed, dict):
+                _OLLAMA_WORKING_TEXT_MODEL = model_name
+                return parsed
+        except Exception:
+            pass
+
+        # Defensive extraction if model leaks wrapper text around JSON.
+        match = re.search(r"\{[\s\S]*\}", response_text)
+        if not match:
+            continue
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                _OLLAMA_WORKING_TEXT_MODEL = model_name
+                return parsed
+        except Exception:
+            continue
+
+    return None
 
 
 def _call_groq(prompt: str) -> str | None:
@@ -187,33 +227,124 @@ def _call_groq(prompt: str) -> str | None:
         return None
 
 
-def _llm_cinematic_query(text: str, emotion: str) -> str | None:
+def _extract_geo_named_entities(text: str) -> list[str]:
+    """
+    Extract geographic/iconic proper nouns (place names, phenomena, landmarks).
+    E.g., 'Blood Falls', 'Antarctica', 'Namib Desert', 'McMurdo'
+    Returns a list of extracted terms in priority order.
+    """
+    geo_patterns = [
+        r'\bblood\s*falls?\b',
+        r'\bglacier\b',
+        r'\biceberg\b',
+        r'\bpolar\b',
+        r'\barctic\b',
+        r'\bauror(a|as)\b',
+        r'\bmcmurdo\b',
+        r'\bantarct[ic]+a\b',
+        r'\bnamib\s+desert?\b',
+        r'\bgreat\s+barrier\s+reef\b',
+        r'\bthunderstorm\b',
+        r'\bgrand\s+canyon?\b',
+        r'\bsahara\b',
+        r'\bamazon\s+rainforest?\b',
+        r'\bniagara\s+falls?\b',
+        r'\bMount\s+Everest\b',
+        r'\bDeath\s+Valley\b',
+        r'\bYellow\s+Stone\b',
+        r'\bIceland\b',
+        r'\bMaldives?\b',
+        r'\bNorway\b',
+        r'\bNew\s+Zealand\b',
+        r'\bPatagonia\b',
+        r'\bGalapagos\b',
+    ]
+    
+    extracted: list[str] = []
+    lower_text = text.lower()
+    
+    for pattern in geo_patterns:
+        matches = re.findall(pattern, lower_text, re.IGNORECASE)
+        for match in matches:
+            normalized = " ".join(match.split()).lower().strip()
+            if normalized and normalized not in extracted:
+                extracted.append(normalized)
+    
+    return extracted
+
+
+def _blood_glacier_query(text: str, emotion: str) -> str | None:
+    lower = text.lower()
+    has_blood_or_bleeding = any(token in lower for token in ("blood", "bleeding"))
+    has_ice_context = any(token in lower for token in ("glacier", "antarctica", "antarctic", "ice", "iceberg"))
+    if not (has_blood_or_bleeding and has_ice_context):
+        return None
+
+    if any(token in lower for token in ("oxidiz", "iron", "salty", "rust")):
+        base = "iron rich red water glacier antarctica"
+    else:
+        base = "blood falls red water glacier antarctica"
+
+    if emotion == "suspense":
+        base = f"{base} moody shadow"
+    elif emotion == "excitement":
+        base = f"{base} dynamic motion"
+    else:
+        base = f"{base} cinematic"
+
+    return " ".join(base.split()[:10])
+
+
+def _llm_cinematic_query(text: str, emotion: str, variation_hint: str = "") -> str | None:
     """
     Use a free LLM (Ollama locally, Groq cloud) to write a specific cinematic
     stock footage search query for the given narration line.
+
+    If geographic names are detected (e.g., 'Blood Falls', 'Antarctica'),
+    the prompt prioritizes searching for those iconic locations.
 
     Results are cached by (text, emotion) so repeated runs are instant.
     Falls back to None if no LLM is reachable (caller uses keyword fallback).
     """
     _load_query_cache()
-    cache_key = f"qv2|{text.lower().strip()}|{emotion}"
+    hint_key = " ".join((variation_hint or "").lower().split()[:10])
+    cache_key = f"qv4|{text.lower().strip()}|{emotion}|{hint_key}"
     if cache_key in _QUERY_CACHE:
         return _QUERY_CACHE[cache_key]
+
+    geo_entities = _extract_geo_named_entities(text)
+    geo_hint = ""
+    if geo_entities:
+        geo_hint = (
+            f"PRIORITY: The narrator mentions {', '.join(geo_entities)}. "
+            f"Include these names in the search query; "
+            f"these are specific iconic places/phenomena the viewer should see. "
+        )
+
+    diversity_hint = ""
+    if hint_key:
+        diversity_hint = (
+            f"Recent nearby visual queries: {hint_key}. "
+            f"Avoid repeating the same opening nouns; vary the shot angle or subject detail when possible. "
+        )
 
     prompt = (
         f'You are helping find stock footage for a short video.\n'
         f'The narrator says: "{text}"\n'
         f'Scene emotion: {emotion}\n'
-        f"Write ONE cinematic stock footage search query, max 8 words, "
+        f'{geo_hint}'
+        f'{diversity_hint}'
+        f"Write ONE cinematic stock footage search query, max 10 words, "
         f"no quotes. Focus on VISUALS not words. Be specific and concrete. "
+        f"If geographic names appear, prioritize them. "
         f"Reply with ONLY the query, nothing else."
     )
 
     result = _call_ollama(prompt) or _call_groq(prompt)
     if result:
-        # Sanitise: strip quotes, truncate to 10 words max.
+        # Sanitise: strip quotes, truncate to 12 words max.
         cleaned = re.sub(r'["\'\n]', "", result).strip()
-        cleaned = " ".join(cleaned.split()[:10])
+        cleaned = " ".join(cleaned.split()[:12])
         if len(cleaned) > 4:
             _QUERY_CACHE[cache_key] = cleaned
             _save_query_cache()
@@ -361,6 +492,24 @@ def _normalized_transition(value: str | None, fallback: str) -> str:
     return candidate if candidate in VALID_TRANSITIONS else fallback
 
 
+def _normalized_source_preferences(raw: object, fallback: list[str]) -> list[str]:
+    prefs: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            token = re.sub(r"[^a-zA-Z0-9\-]+", "", str(item or "").lower()).strip()
+            if token in VALID_SOURCE_PREFERENCES and token not in prefs:
+                prefs.append(token)
+
+    if prefs:
+        return prefs
+
+    for token in fallback:
+        if token in VALID_SOURCE_PREFERENCES and token not in prefs:
+            prefs.append(token)
+
+    return prefs or ["local", "pexels", "pixabay", "openverse", "ai-qwen", "youtube-cc"]
+
+
 def _normalized_clip_length(value: object, fallback: float) -> float:
     try:
         parsed = float(value)
@@ -401,7 +550,13 @@ def _normalized_visual_query(raw: object, fallback: str) -> str:
     if not query:
         return fallback
     query = re.sub(r"[\"']", "", query)
-    query = " ".join(query.split()[:12]).strip()
+    tokens = [
+        t
+        for t in re.findall(r"[a-zA-Z']+", query.lower())
+        if len(t) >= 3
+        and t not in {"cinematic", "4k", "broll", "b-roll", "documentary", "stock", "footage", "video"}
+    ]
+    query = " ".join(tokens[:10]).strip()
     return query if len(query) >= 5 else fallback
 
 
@@ -413,6 +568,7 @@ def _ollama_structured_scene_plan(
     fallback_transition: str,
     fallback_clip_length: float,
     story_context: dict | None = None,
+    recent_queries: list[str] | None = None,
     fallback_pacing: str = "fast",
     timeout_seconds: int = 12,
     max_predict: int = 300,
@@ -420,8 +576,8 @@ def _ollama_structured_scene_plan(
     """Return a validated scene profile from Ollama strict JSON mode."""
     _load_scene_plan_cache()
     cache_key = (
-        f"scene:v2|{text.lower().strip()}|{fallback_emotion}|{fallback_transition}|"
-        f"{fallback_pacing}|{fallback_clip_length:.2f}"
+        f"scene:v3|{text.lower().strip()}|{fallback_emotion}|{fallback_transition}|"
+        f"{fallback_pacing}|{fallback_clip_length:.2f}|{' '.join((recent_queries or [])[-3:]).lower().strip()}"
     )
     cached = _SCENE_PLAN_CACHE.get(cache_key)
     if isinstance(cached, dict):
@@ -436,12 +592,14 @@ def _ollama_structured_scene_plan(
         "- pacing: slow | medium | fast\n"
         "- transition_type: jump_cut | zoom_in | whip | fade\n"
         "- clip_length_seconds: number between 1.0 and 3.5\n"
+        "- preferred_sources: ordered list drawn from local, pexels, openverse, youtube-cc, ai-qwen\n"
         "JSON schema:\n"
         '{"visual_query":"string max 12 words",'
         '"emotion":"string",'
         '"pacing":"string",'
         '"transition_type":"string",'
         '"clip_length_seconds":1.6,'
+        '"preferred_sources":["pexels","openverse"],'
         '"emphasis_words":["word1","word2"],'
         '"highlight_phrase":"short optional phrase"}\n'
         f"Narration chunk: {text}\n"
@@ -449,6 +607,8 @@ def _ollama_structured_scene_plan(
         f"Current emotion: {fallback_emotion}\n"
         f"Story theme: {str((story_context or {}).get('summary_visual_theme') or '').strip()}\n"
         f"Story key entities: {', '.join(_context_entities_for_chunk(text, story_context))}\n"
+        f"Recent nearby visual queries: {' | '.join((recent_queries or [])[-3:])}\n"
+        "Avoid repeating the same opening nouns as nearby scenes when possible.\n"
         "Output only one JSON object."
     )
     raw = _call_ollama_json(
@@ -804,12 +964,12 @@ def _apply_caps_style(text: str, emphasis_words: list[str]) -> str:
 def _chunk_size(words_per_second: float) -> int:
     # Keep captions readable and semantically useful; avoid hyper-fragmented 2-word subtitles.
     if words_per_second >= 3.6:
-        return 4
-    if words_per_second >= 2.8:
         return 5
-    if words_per_second >= 2.0:
+    if words_per_second >= 2.8:
         return 6
-    return 7
+    if words_per_second >= 2.0:
+        return 7
+    return 8
 
 
 def _chunk_words(words: list[WordToken], target_size: int) -> list[list[WordToken]]:
@@ -975,17 +1135,58 @@ def _transition_for_segment(
     return candidate
 
 
-def _cinematic_query(text: str, emotion: str, story_context: dict | None = None) -> str:
-    # Try free LLM first — much more creative and specific than keyword extraction.
-    llm_result = _llm_cinematic_query(text, emotion)
+def _cinematic_query(
+    text: str,
+    emotion: str,
+    story_context: dict | None = None,
+    recent_visual_queries: list[str] | None = None,
+) -> str:
+    def _compact_visual_query(raw: str) -> str:
+        noise = {
+            "cinematic", "4k", "b-roll", "broll", "stock", "video"
+        }
+        tokens = [
+            t
+            for t in re.findall(r"[a-zA-Z']+", (raw or "").lower())
+            if len(t) >= 3 and t not in noise
+        ]
+        if not tokens:
+            return "nature wildlife"
+        return " ".join(tokens[:10])
+
+    blood_query = _blood_glacier_query(text, emotion)
+    if blood_query:
+        return _compact_visual_query(blood_query)
+
+    # GEOGRAPHIC PRIORITY: Check for named locations/phenomena first
+    geo_entities = _extract_geo_named_entities(text)
+    if geo_entities:
+        # Generate query: "blood falls antarctica" is more specific than "water bleeding antarctica"
+        geo_query = " ".join(geo_entities)
+        # Combine with broad sentiment if needed
+        if emotion == "suspense":
+            geo_query = f"{geo_query} moody shadow"
+        elif emotion == "excitement":
+            geo_query = f"{geo_query} dynamic motion"
+        else:
+            geo_query = f"{geo_query} cinematic"
+        return _compact_visual_query(geo_query)
+
+    # Try free LLM next — much more creative and specific than keyword extraction.
+    variation_hint = ""
+    if recent_visual_queries:
+        variation_hint = " | ".join(recent_visual_queries[-4:])
+
+    llm_result = _llm_cinematic_query(text, emotion, variation_hint)
     context_entities = _context_entities_for_chunk(text, story_context)
     if llm_result:
-        llm_lower = llm_result.lower()
+        llm_clean = _compact_visual_query(llm_result)
+        llm_lower = llm_clean.lower()
         for entity in context_entities:
             if entity and entity not in llm_lower:
                 # Keep concrete subject tokens explicit in the final query.
-                return f"{entity} {llm_result}".strip()
-        return llm_result
+                return _compact_visual_query(f"{entity} {llm_clean}")
+        return llm_clean
 
     # Keyword fallback (no LLM available).
     raw_keywords = suggest_scene_keywords(text, max_keywords=6)
@@ -1049,13 +1250,13 @@ def _cinematic_query(text: str, emotion: str, story_context: dict | None = None)
     base = " ".join(base_terms)
 
     if BRAND_PHRASE.lower() in text.lower():
-        return "cinematic forest mist sunlight nature life close-up 4k"
+        return "forest mist sunlight nature closeup"
 
     if emotion == "suspense":
-        return f"cinematic {base} moody atmosphere natural light 4k"
+        return _compact_visual_query(f"{base} moody shadow texture")
     if emotion == "excitement":
-        return f"cinematic {base} dynamic motion handheld 4k"
-    return f"cinematic {base} natural light b-roll 4k"
+        return _compact_visual_query(f"{base} dynamic motion")
+    return _compact_visual_query(f"{base} calm closeup")
 
 
 def _scene_intent_profile(text: str) -> dict[str, str | float]:
@@ -1063,6 +1264,42 @@ def _scene_intent_profile(text: str) -> dict[str, str | float]:
         if pattern.search(text):
             return dict(profile)
     return {}
+
+
+def _source_preferences_for_segment(
+    text: str,
+    visual_query: str,
+    emotion: str,
+    anchor_terms: list[str] | None = None,
+) -> list[str]:
+    corpus = f"{text} {visual_query} {emotion}".lower()
+    anchors = [str(item).strip().lower() for item in (anchor_terms or []) if str(item).strip()]
+
+    # God-mode default: local first, then stock providers, then AI generation, then YouTube CC fallback.
+    default_order = ["local", "pexels", "pixabay", "openverse", "ai-qwen", "youtube-cc"]
+
+    if any(token in corpus for token in ("glacier", "antarctica", "antarctic", "iceberg", "ice shelf", "blood falls", "bloodfalls", "meltwater", "red water", "iron rich", "oxidiz", "bleeding")):
+        return default_order
+
+    if any(token in corpus for token in ("space", "universe", "galaxy", "void", "darkness", "empty space", "matter", "atom", "particle", "elements")):
+        return default_order
+
+    if any(token in corpus for token in ("earth from space", "nasa", "cosmic", "orbital", "stellar", "nebula", "astronom")):
+        return default_order
+
+    if any(token in corpus for token in ("phone", "smartphone", "room", "body", "breath", "breathe", "air", "eyes", "skin", "city", "street", "walking", "silhouette")):
+        return default_order
+
+    if any(token in corpus for token in ("science", "biology", "neuron", "brain", "cell", "heartbeat", "blood", "dna", "molecule", "electric")):
+        return default_order
+
+    if anchors:
+        return default_order
+
+    if emotion == "suspense":
+        return default_order
+
+    return default_order
 
 
 def _words_from_segment(seg: TranscriptSegment) -> list[WordToken]:
@@ -1119,6 +1356,7 @@ def build_plan(
     ollama_budget_left = max(0, int(ollama_scene_budget))
     ollama_used = 0
     ollama_skipped = 0
+    recent_visual_queries: list[str] = []
 
     scene_payload: list[dict] = []
 
@@ -1143,6 +1381,7 @@ def build_plan(
             # Use both the full sentence segment and the local chunk for stronger scene intent.
             scene_context_text = f"{seg_text} {chunk_text}".strip()
             emphasis_words = _important_words(scene_context_text)
+            anchor_terms = _context_entities_for_chunk(scene_context_text, story_context)
             intent = _scene_intent_profile(scene_context_text)
             scene_index += 1
             emotion = str(intent.get("emotion") or _emotion_for_text(scene_context_text))
@@ -1156,7 +1395,10 @@ def build_plan(
                 transition_type = str(intent["transition_type"])
 
             segment_clip_len = float(intent.get("clip_length_seconds") or clip_len)
-            base_query = str(intent.get("query") or _cinematic_query(scene_context_text, emotion, story_context))
+            base_query = str(
+                intent.get("query")
+                or _cinematic_query(scene_context_text, emotion, story_context, recent_visual_queries)
+            )
 
             priority = _scene_runtime_priority(scene_context_text, emphasis_words, intent)
             # Always enrich the first scenes; then use budget for high-priority chunks.
@@ -1178,6 +1420,7 @@ def build_plan(
                     fallback_transition=transition_type,
                     fallback_clip_length=segment_clip_len,
                     story_context=story_context,
+                    recent_queries=recent_visual_queries,
                     fallback_pacing="fast",
                     timeout_seconds=10 if priority >= 2 else 7,
                     max_predict=280 if priority >= 2 else 180,
@@ -1195,10 +1438,29 @@ def build_plan(
                 highlight_phrase = _normalized_highlight_phrase(structured.get("highlight_phrase"))
                 visual_query = _normalized_visual_query(structured.get("visual_query"), base_query)
                 pacing = _normalized_pacing(str(structured.get("pacing") or ""), "fast")
+                preferred_sources = _normalized_source_preferences(
+                    structured.get("preferred_sources"),
+                    _source_preferences_for_segment(scene_context_text, visual_query, emotion, anchor_terms),
+                )
             else:
-                visual_query = base_query
+                visual_query = _normalized_visual_query(base_query, base_query)
                 highlight_phrase = BRAND_PHRASE if BRAND_PHRASE.lower() in chunk_text.lower() else ""
                 pacing = "fast"
+                preferred_sources = _source_preferences_for_segment(scene_context_text, visual_query, emotion, anchor_terms)
+
+            # Prevent query collapse across adjacent segments from the same sentence/chunk group.
+            if plan and visual_query == plan[-1].visual_query:
+                modifiers = ["closeup", "wide", "tracking", "macro"]
+                mod = modifiers[(len(plan) + scene_index) % len(modifiers)]
+                seed_word = ""
+                if emphasis_words:
+                    seed_word = str(emphasis_words[0]).strip().lower()
+                extra = f" {seed_word}" if seed_word and seed_word not in visual_query else ""
+                visual_query = _normalized_visual_query(f"{visual_query} {mod}{extra}", visual_query)
+
+            recent_visual_queries.append(visual_query)
+            if len(recent_visual_queries) > 5:
+                recent_visual_queries.pop(0)
 
             recent_transitions.append(transition_type)
 
@@ -1242,6 +1504,8 @@ def build_plan(
                     pacing=pacing,
                     transition_type=transition_type,
                     clip_length_seconds=segment_clip_len,
+                    preferred_sources=preferred_sources,
+                    anchor_terms=anchor_terms,
                 )
             )
 
@@ -1288,6 +1552,8 @@ def build_plan(
                 pacing=original.pacing,
                 transition_type=_normalized_transition(str(edit.get("transition_type") or ""), original.transition_type),
                 clip_length_seconds=_normalized_clip_length(edit.get("clip_length_seconds"), original.clip_length_seconds),
+                preferred_sources=original.preferred_sources,
+                anchor_terms=original.anchor_terms,
             )
             if log and str(edit.get("reason") or "").strip():
                 log(f"Scene critic adjusted segment {idx + 1}: {str(edit.get('reason')).strip()}")

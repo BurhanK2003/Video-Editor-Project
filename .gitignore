@@ -5,3 +5,28 @@ my/
 .venv/
 __pycache__/
 *.py[cod]
+
+# Python/runtime caches
+**/__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local LLM/runtime state
+video-auto-editor/.llm_query_cache.json
+video-auto-editor/.llm_scene_plan_cache.json
+video-auto-editor/.llm_story_context_cache.json
+video-auto-editor/.env.cpu-optimized
+
+# Local temporary render artifacts
+*.temp-audio.m4a
+*.part
+*.log
+
+# Local reference media
+VN20250422_101010.mp4
+
+# Remotion local dependencies/build output
+video-auto-editor/remotion_renderer/node_modules/
+video-auto-editor/remotion_renderer/dist/
+video-auto-editor/remotion_renderer/.cache/

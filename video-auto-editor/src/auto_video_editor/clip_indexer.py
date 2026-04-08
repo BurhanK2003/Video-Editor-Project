@@ -8,6 +8,10 @@ from pathlib import Path
 
 import numpy as np
 
+# Quiet decoder warning spam from damaged H.264 clips during OpenCV probing/indexing.
+os.environ.setdefault("IMAGEIO_FFMPEG_LOGLEVEL", "error")
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
 IGNORED_PATH_PARTS = {"_stock_cache", "_clip_cache", "__pycache__", "batch_logs", "async_online"}
 
@@ -447,10 +451,29 @@ class ClipIndexer:
     def build_local_scene_index(self, clip_paths: list[Path] | None = None) -> list[SceneEmbedding]:
         clips = clip_paths if clip_paths is not None else self.list_local_clips()
         all_scenes: list[SceneEmbedding] = []
-        for path in clips:
+        total = len(clips)
+        if total == 0:
+            self.log("CLIP scene index skipped: no local clips found.")
+            return all_scenes
+
+        self.log(f"CLIP scene index starting: clips={total}, model={self.model_id}")
+        self.log("CLIP scene index warm-up: loading CLIP model...")
+        try:
+            self._load_clip_model()
+        except Exception as exc:
+            self.log(f"CLIP model warm-up failed: {exc}")
+            raise
+
+        progress_every = max(1, min(10, total // 8 if total >= 8 else 1))
+        for idx, path in enumerate(clips, start=1):
             try:
                 scenes = self.index_clip(path)
                 all_scenes.extend(scenes)
+                if idx % progress_every == 0 or idx == total:
+                    self.log(
+                        "CLIP scene index progress: "
+                        f"{idx}/{total} clips, scenes={len(all_scenes)}"
+                    )
             except Exception as exc:
                 self.log(f"Clip indexing failed for {path.name}: {exc}")
         self.log(f"CLIP scene index ready: clips={len(clips)}, scenes={len(all_scenes)}")

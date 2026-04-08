@@ -66,17 +66,20 @@ class VideoEngine:
             log=self._log,
             scene_shortlist=int(config.get("match_scene_shortlist", 28)),
             avoid_clip_repetition=bool(config.get("avoid_clip_repetition", True)),
-            clip_repeat_cooldown=int(config.get("clip_repeat_cooldown", 8)),
+            clip_repeat_cooldown=int(config.get("clip_repeat_cooldown", 15)),
+            strict_no_repeat_within_scenes=max(0, int(config.get("strict_no_repeat_within_scenes", 15))),
         )
         selected_music_track = resolve_music_track(
             Path(music_path) if music_path else None,
             voiceover_path=voiceover,
+            transcript_text=" ".join((seg.text or "") for seg in segments),
             log=self._log,
         )
         timeline = apply_rhythm_sync(
             timeline=timeline,
             voiceover_path=voiceover,
             music_path=selected_music_track,
+            subtitle_plan=plan,
             log=self._log,
         )
 

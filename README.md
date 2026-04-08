@@ -60,17 +60,58 @@ Optional stock footage setup:
 @"
 PEXELS_API_KEY=your_pexels_key
 PIXABAY_API_KEY=your_pixabay_key
+# Optional: YouTube CC fallback reliability (Netscape cookies export)
+# YTDLP_COOKIES_FILE=E:/path/to/youtube-cookies.txt
+# Optional: Ollama model for AI-generated motion clips (Gemma 4 recommended)
+# OLLAMA_MEDIA_MODEL=gemma4:latest
+# Optional: Ollama model for scene planning/query/reranking
+# OLLAMA_TEXT_MODEL=gemma4:latest
+# OLLAMA_RERANK_MODEL=gemma4:latest
+# Optional: Claude-style local skill layer over Ollama prompts
+# OLLAMA_SKILLS_ENABLED=1
+# OLLAMA_SKILL_SCENE=claude_scene
+# OLLAMA_SKILL_JSON=claude_json
+# OLLAMA_SKILL_RERANK=claude_rerank
+# OLLAMA_SKILL_VISUAL=claude_visual
 "@ | Set-Content .env
 ```
 
 The app will read `PEXELS_API_KEY` and `PIXABAY_API_KEY` from the process environment or a local `.env` file in the project root.
 Openverse image search is keyless and works without API credentials.
+The YouTube Creative Commons fallback can use `YTDLP_COOKIES_FILE` (path to a Netscape cookies file) when YouTube challenges unauthenticated requests.
+AI generated fallback clips can be synthesized through local Ollama using `OLLAMA_MEDIA_MODEL` (defaults to `gemma4:latest`, then falls back to other local models).
+Scene planning/query generation uses `OLLAMA_TEXT_MODEL` and shortlist reranking can use `OLLAMA_RERANK_MODEL` (both default to `gemma4:latest` with automatic fallback).
+
+Local "Claude-style" behavior is available via a free prompt-skill layer (`OLLAMA_SKILLS_ENABLED=1`) that improves scene planning, strict JSON compliance, reranking, and visual prompt quality while still using your Ollama model.
+
+Suggested free Ollama pulls:
+
+```powershell
+ollama pull gemma4:latest
+ollama pull qwen2.5:7b-instruct
+ollama pull llama3.2
+```
 
 ## Run
 
 ```powershell
 & "E:/Personal Projects/Video-Editor-Project/.venv/Scripts/python.exe" -m src.auto_video_editor.main
 ```
+
+## Fast Code Navigation
+
+To avoid scanning the whole repository for each question, use these two index files first:
+
+- `video-auto-editor/docs/CODEBASE_MAP.md`
+- `video-auto-editor/src/auto_video_editor/README.md`
+
+They provide:
+
+- Entry points (GUI, CLI, orchestration)
+- Module-by-module responsibilities
+- "If question is about X, open Y" routing
+
+This keeps troubleshooting and feature work focused on a small set of files per task.
 
 ## Workflow Modes
 
@@ -132,6 +173,14 @@ episode2.wav,Why Birds Fly in Formation,birds sky migration aerial,gradient_fill
 ```
 
 With stock fetching enabled, the app can download stock clips/images and then match from the combined pool of your local clips + downloaded stock assets. If you leave `Clips Folder` empty, it will rely entirely on stock assets. Downloaded stock files are cached in `output/_stock_cache`.
+
+Source strategy now supports five visual acquisition paths:
+
+- local clips folder
+- Pexels video
+- Openverse images
+- YouTube Creative Commons clips
+- AI generated motion clips (Ollama + Qwen)
 
 Phase 1 AI matching now does three things:
 

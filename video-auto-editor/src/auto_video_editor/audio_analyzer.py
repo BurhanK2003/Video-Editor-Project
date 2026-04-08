@@ -36,6 +36,52 @@ def _audio_duration_seconds(audio_path: Path) -> float:
         return float(clip.duration or 0.0)
 
 
+def _split_script_sentences(script_text: str) -> list[str]:
+    chunks = re.split(r"(?:\n+|(?<=[.!?])\s+)", script_text or "")
+    cleaned = [chunk.strip() for chunk in chunks if chunk and chunk.strip()]
+    return cleaned
+
+
+def _script_segments_with_timing(script_text: str, duration_seconds: float) -> list[TranscriptSegment]:
+    lines = _split_script_sentences(script_text)
+    if not lines:
+        return []
+
+    total_duration = max(0.1, float(duration_seconds or 0.0))
+    tokenized = [re.findall(r"[A-Za-z0-9']+", line) for line in lines]
+    token_counts = [max(1, len(tokens)) for tokens in tokenized]
+    total_tokens = max(1, sum(token_counts))
+
+    segments: list[TranscriptSegment] = []
+    cursor = 0.0
+    for idx, line in enumerate(lines):
+        share = token_counts[idx] / total_tokens
+        seg_duration = total_duration * share
+        seg_start = cursor
+        seg_end = total_duration if idx == len(lines) - 1 else min(total_duration, cursor + seg_duration)
+        cursor = seg_end
+
+        words = tokenized[idx]
+        word_tokens: list[WordToken] = []
+        if words:
+            step = max(0.01, (seg_end - seg_start) / max(1, len(words)))
+            for widx, token in enumerate(words):
+                ws = seg_start + (widx * step)
+                we = seg_end if widx == len(words) - 1 else min(seg_end, seg_start + ((widx + 1) * step))
+                word_tokens.append(WordToken(start=float(ws), end=float(we), text=token))
+
+        segments.append(
+            TranscriptSegment(
+                start=float(seg_start),
+                end=float(seg_end),
+                text=line,
+                words=word_tokens or None,
+            )
+        )
+
+    return segments
+
+
 def transcribe_voiceover_whisper(voiceover_path: Path, model_size: str, log: callable | None = None) -> list[TranscriptSegment]:
     try:
         from faster_whisper import WhisperModel
@@ -178,8 +224,26 @@ def energy_at_time(rms_times: list[float], rms_values: list[float], timestamp: f
     return 0.0
 
 
-def analyze_audio(voiceover_path: Path, music_path: Path | None, whisper_model: str, log: callable | None = None) -> AudioAnalysis:
-    segments = transcribe_voiceover_whisper(voiceover_path, whisper_model, log=log)
+def analyze_audio(
+    voiceover_path: Path,
+    music_path: Path | None,
+    whisper_model: str,
+    log: callable | None = None,
+    script_text: str = "",
+) -> AudioAnalysis:
+    script_override = (script_text or "").strip()
+    if script_override:
+        duration = _audio_duration_seconds(voiceover_path)
+        segments = _script_segments_with_timing(script_override, duration)
+        if log:
+            log(
+                "Audio analysis: using provided script for captions/transcript "
+                f"(segments={len(segments)}, duration={duration:.2f}s)."
+            )
+        if not segments:
+            segments = [TranscriptSegment(start=0.0, end=max(0.1, duration), text=script_override)]
+    else:
+        segments = transcribe_voiceover_whisper(voiceover_path, whisper_model, log=log)
     keywords = extract_keywords_from_transcript(segments)
     rms_times, rms_values = compute_rms_energy(voiceover_path, hop_seconds=0.1)
 
